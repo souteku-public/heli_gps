@@ -4,3 +4,7 @@ __pycache__/
 *.wav
 *.csv
 ui_settings.json
+
+# 標高データ(各局が自分で取得・変換する。同梱・再配布しない)
+dem/
+dem_src/

@@ -196,10 +196,15 @@ def shooting_point(
         """水平距離 s における光軸の標高."""
         return h_air - s * tan_t
 
+    nodata = [0]                             # 標高が引けなかった回数
+
     def ground(s: float) -> float:
         la, lo = offset_latlon(lat, lon, bearing, s)
         e = dem.elevation(la, lo)
-        return cfg.missing_elevation_m if e is None else e
+        if e is None:
+            nodata[0] += 1
+            return cfg.missing_elevation_m
+        return e
 
     s_prev = 0.0
     d_prev = ray_alt(0.0) - ground(0.0)     # 光軸と地面の高度差
@@ -259,6 +264,11 @@ def shooting_point(
         reason = f"推定誤差 約{error:.0f}m。地名の取り違えに注意"
     if occluded and quality == "good":
         reason = "手前の地形で遮られた位置です"
+    if nodata[0]:
+        # 標高タイルが用意されていない範囲を海面とみなして計算している。
+        # 山間部なら数百m外れうるので、良好とは言わない。
+        quality = "poor"
+        reason = "標高データの無い範囲です(海面とみなして計算)。" + reason
 
     return ShotPoint(lat=t_lat, lon=t_lon, ground_elev_m=elev,
                      ground_range_m=hit, slant_range_m=slant,

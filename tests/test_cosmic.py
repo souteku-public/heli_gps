@@ -340,3 +340,123 @@ def test_uart_default_is_unchanged_for_nnn():
     assert sig.parameters["data_bits"].default == 7
     assert sig.parameters["parity"].default == "even"
     assert UartDecoder().char_bits == 10
+
+
+# ---------------- 250mメッシュ標高(国土数値情報 G04-d) ----------------
+
+
+def _dbf(rows: list[tuple[str, str]]) -> bytes:
+    """G04-d と同じ項目構成の最小DBFを作る(試験用)."""
+    import struct
+    fields = [("G04d_001", 10)] + [(f"G04d_{i:03d}", 7) for i in range(2, 11)]
+    rlen = 1 + sum(ln for _n, ln in fields)
+    hlen = 32 + 32 * len(fields) + 1
+    head = bytearray(32)
+    head[0] = 3
+    head[4:12] = struct.pack("<IHH", len(rows), hlen, rlen)
+    body = bytearray()
+    for name, ln in fields:
+        fd = bytearray(32)
+        fd[0:len(name)] = name.encode()
+        fd[11] = ord("C")
+        fd[16] = ln
+        body += fd
+    body += b"\x0d"
+    for code, elev in rows:
+        rec = b" " + code.encode().ljust(10) + elev.encode().ljust(7)
+        body += rec.ljust(rlen, b" ")
+    return bytes(head) + bytes(body)
+
+
+def _g04d_zip(path, mesh1: int, value_of) -> None:
+    """1次メッシュ1枚ぶんの G04-d ZIP を作る。value_of(行, 列) → 標高 or None."""
+    import zipfile
+    rows = []
+    for r2 in range(8):
+        for c2 in range(8):
+            for r3 in range(0, 10, 3):          # 全セルは重いので間引く
+                for c3 in range(0, 10, 3):
+                    for d4 in (1, 2, 3, 4):
+                        for d5 in (1, 2, 3, 4):
+                            code = f"{mesh1:04d}{r2}{c2}{r3}{c3}{d4}{d5}"
+                            from cosmic_decoder.dem import mesh5_cell
+                            _m, r, c = mesh5_cell(code)
+                            v = value_of(r, c)
+                            rows.append((code, "unknown" if v is None else f"{v:.1f}"))
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(f"G04-d-11_{mesh1:04d}-jgd_ElevationAndSlopeAngleFifthMesh.dbf",
+                   _dbf(rows))
+
+
+def test_mesh5_code_decodes_to_the_right_cell():
+    """5次メッシュコードの行・列が標準地域メッシュの定義どおりであること."""
+    from cosmic_decoder.dem import mesh1_of, mesh1_origin, mesh5_cell
+    assert mesh5_cell("5339000011") == (5339, 0, 0)        # 南西の隅
+    assert mesh5_cell("5339000012") == (5339, 0, 1)        # 5次: 2=南東
+    assert mesh5_cell("5339000013") == (5339, 1, 0)        # 5次: 3=北西
+    assert mesh5_cell("5339000021") == (5339, 0, 2)        # 4次: 2=南東
+    assert mesh5_cell("5339779944") == (5339, 319, 319)    # 北東の隅
+    # 東京駅(35.681, 139.767)は1次メッシュ5339、3次メッシュ53394611
+    assert mesh1_of(35.681, 139.767) == 5339
+    lat0, lon0 = mesh1_origin(5339)
+    assert lat0 == pytest.approx(35.0 + 20.0 / 60.0) and lon0 == 139.0
+    _m, r, c = mesh5_cell("5339461111")
+    assert lat0 + r * 7.5 / 3600 <= 35.681 < lat0 + (r + 4) * 7.5 / 3600
+    assert lon0 + c * 11.25 / 3600 <= 139.767 < lon0 + (c + 4) * 11.25 / 3600
+    with pytest.raises(ValueError):
+        mesh5_cell("5339000015")                           # 5次は1〜4
+
+
+def test_build_dem_converts_g04d_zip_and_lookup_matches(tmp_path):
+    """G04-d の ZIP → タイル → 標高の参照、まで通ること."""
+    from cosmic_decoder import MeshElevation
+    from cosmic_decoder.build_dem import main
+    from cosmic_decoder.dem import MESH5_LAT_STEP, MESH5_LON_STEP, mesh1_origin
+    src, out = tmp_path / "src", tmp_path / "dem"
+    src.mkdir()
+    _g04d_zip(src / "G04-d-11_5339-jgd_GML.zip", 5339,
+              lambda r, c: None if (r, c) == (0, 0) else 100.0 + r)
+    assert main(["--from-zip", str(src), "--out", str(out)]) == 0
+    dem = MeshElevation(str(out))
+    assert dem.available()
+    lat0, lon0 = mesh1_origin(5339)
+    # 行12のセル中心(列は同じ値が並ぶので補間しても行で決まる)
+    la = lat0 + (12 + 0.5) * MESH5_LAT_STEP
+    lo = lon0 + (40 + 0.5) * MESH5_LON_STEP
+    assert dem.elevation(la, lo) == pytest.approx(112.0, abs=0.01)
+    # "unknown" のセルは海面(0m)として扱う
+    assert dem.elevation(lat0 + 0.5 * MESH5_LAT_STEP,
+                         lon0 + 0.5 * MESH5_LON_STEP) == pytest.approx(0.0, abs=60)
+
+
+def test_missing_tile_is_reported_not_assumed_sea(tmp_path):
+    """用意していない範囲は None(=分からない)を返し、海と決めつけないこと."""
+    from cosmic_decoder import MeshElevation
+    from cosmic_decoder.build_dem import main
+    from cosmic_decoder.dem import sea_marker_path
+    src, out = tmp_path / "src", tmp_path / "dem"
+    src.mkdir()
+    _g04d_zip(src / "G04-d-11_5339-jgd_GML.zip", 5339, lambda r, c: 500.0)
+    main(["--from-zip", str(src), "--out", str(out)])
+    dem = MeshElevation(str(out))
+    assert dem.elevation(36.2, 138.5) is None              # 5438 は未取得
+    # 陸の無いメッシュとして記録されていれば海面(0m)
+    open(sea_marker_path(str(out), 5438), "w").close()
+    assert MeshElevation(str(out)).elevation(36.2, 138.5) == 0.0
+
+
+def test_shot_point_is_marked_poor_without_elevation_data(tmp_path):
+    """標高タイルの無い範囲で計算した撮影地点は good にしないこと."""
+    from cosmic_decoder import MeshElevation
+    dem = MeshElevation(str(tmp_path))                     # タイル無し
+    r = shooting_point(36.2, 138.5, 2000.0, 90.0, -45.0, dem)
+    assert isinstance(r, ShotPoint)
+    assert r.quality == "poor" and "標高データ" in r.reason
+
+
+def test_dem_tiles_are_not_tracked_by_git():
+    """標高タイルは同梱・再配布しない(各局が自分で取得する)方針であること."""
+    import pathlib as _p
+    root = _p.Path(__file__).resolve().parent.parent
+    ig = (root / ".gitignore").read_text(encoding="utf-8")
+    assert "dem/" in ig and "dem_src/" in ig
