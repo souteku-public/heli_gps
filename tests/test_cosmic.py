@@ -460,3 +460,99 @@ def test_dem_tiles_are_not_tracked_by_git():
     root = _p.Path(__file__).resolve().parent.parent
     ig = (root / ".gitignore").read_text(encoding="utf-8")
     assert "dem/" in ig and "dem_src/" in ig
+
+
+# ---------------- 実音声からの判別(probe) ----------------
+
+
+def _mod_audio(framing=("8N1", 8, "none"), n=12, fs=48000, tones=(1200.0, 1800.0),
+               alt=537, speed_zero=False, gap_bits=40):
+    """:MOD 電文を n 回くり返した音声を作る(指定の調歩同期・トーンで)."""
+    from nnn_decoder.modulator import msk_modulate
+    _name, nb, par = framing
+    bits = [1] * 200
+    for k in range(n):
+        pkt = make_mod(lat=35.60 + k * 1e-4, lon=139.70, alt=alt,
+                       g_head=120.0, g_pitch=-40.0)
+        if speed_zero:                       # 機体速度(+26, 2バイト)を0に
+            pkt = pkt[:26] + b"\x00\x00" + pkt[28:]
+        for b in pkt:
+            bits += _bits_for(b, nb, par)
+        bits += [1] * gap_bits
+    bits += [1] * 200
+    return msk_modulate(bits, fs, 1200, f_mark=tones[0], f_space=tones[1])
+
+
+@pytest.mark.parametrize("framing", [("8N1", 8, "none"), ("8E1", 8, "even"),
+                                     ("8O1", 8, "odd")])
+def test_probe_identifies_the_uart_framing(framing):
+    """実音声から調歩同期の構成を言い当てること."""
+    from cosmic_decoder.probe import run_trials
+    x = _mod_audio(framing)
+    best = run_trials(x, 48000.0)[0]
+    assert best.framing == framing[0]
+    assert not best.invert and not best.msb_first
+    assert len(best.packets) >= 10
+    assert best.packets[0][1].alt_m == 537
+
+
+def test_probe_identifies_tones_and_polarity():
+    """トーン周波数が違う場合・極性が逆の場合も見分けること."""
+    from cosmic_decoder.probe import run_trials
+    best = run_trials(_mod_audio(tones=(1300.0, 2100.0)), 48000.0)[0]
+    assert "V.23" in best.tones and not best.invert
+    best = run_trials(_mod_audio(tones=(1800.0, 1200.0)), 48000.0)[0]
+    assert "1200/1800" in best.tones and best.invert
+
+
+def test_probe_reports_nothing_for_noise():
+    from cosmic_decoder.probe import report, run_trials
+    rng = np.random.default_rng(1)
+    x = rng.normal(0, 0.1, 48000 * 2)
+    lines = []
+    assert report(x, 48000.0, run_trials(x, 48000.0), out=lines.append) is None
+    assert any("読めませんでした" in ln for ln in lines)
+
+
+def test_judge_altitude():
+    from cosmic_decoder.probe import judge_altitude
+    assert judge_altitude([1.0, -2.0, 3.0, 0.5])[0] == "標高"
+    assert judge_altitude([36.0, 38.5, 37.0, 35.0])[0] == "楕円体高"
+    assert judge_altitude([5.0])[0] == "不明"                   # 件数不足
+    assert judge_altitude([0.0, 80.0, -60.0, 30.0])[0] == "不明"  # ばらつき過大
+    assert judge_altitude([17.0, 18.0, 16.5])[0] == "不明"       # どちらとも言えない
+
+
+def test_probe_judges_altitude_on_the_ground_with_dem():
+    """地上区間と地面の標高の突き合わせで、楕円体高を見抜けること."""
+    from cosmic_decoder.probe import report, run_trials
+    x = _mod_audio(alt=42, speed_zero=True)            # 地上・高度42m
+    lines = []
+    report(x, 48000.0, run_trials(x, 48000.0), dem=ConstantElevation(5.0),
+           out=lines.append)                           # 地面は標高5m → 差+37m
+    text = "\n".join(lines)
+    assert "【8N1】" in text
+    assert "地上区間" in text and "【楕円体高】" in text
+
+
+def test_probe_cli_end_to_end_with_nnn_cross_check(tmp_path, capsys):
+    """8ch WAV(ch3=NNN, ch4=マップ)を読み、NNN高度との比較まで行えること."""
+    import wave
+    from cosmic_decoder.probe import main
+    from nnn_decoder.modulator import encode_position_to_audio
+    fs = 48000
+    cos = _mod_audio(alt=537, n=30)
+    one = encode_position_to_audio(fs, alt_m=500)      # NNN は標高500m
+    nnn = np.tile(one, int(len(cos) / len(one)) + 1)[:len(cos)]
+    pcm = np.zeros((len(cos), 8), dtype=np.int16)
+    pcm[:, 2] = (nnn * 32767).astype(np.int16)
+    pcm[:, 3] = (cos * 32767).astype(np.int16)
+    p = tmp_path / "rec.wav"
+    with wave.open(str(p), "wb") as w:
+        w.setnchannels(8); w.setsampwidth(2); w.setframerate(fs)
+        w.writeframes(pcm.tobytes())
+    assert main([str(p), "--channel", "4", "--nnn-channel", "3",
+                 "--dem", str(tmp_path / "nodem")]) == 0
+    out = capsys.readouterr().out
+    assert "【8N1】" in out
+    assert "NNN(GPS受信機)の高度との比較: 【楕円体高】" in out
