@@ -47,8 +47,9 @@ def _screen_size() -> tuple[int, int]:
         return 1920, 1080
 
 
-def main():
-    ap = build_parser()
+def main(parser_factory=None, **engine_kw):
+    """parser_factory / engine_kw は音声4ch用の別アプリ(cosmic_heli)が差し替える."""
+    ap = (parser_factory or build_parser)()
     # 既定(0)は画面の約1/9(縦横とも1/3)を自動採用。小さすぎ/大きすぎる
     # ときは数値を指定して上書きできる。ウィンドウはドラッグでリサイズ可。
     ap.add_argument("--preview-width", type=int, default=0,
@@ -72,7 +73,7 @@ def main():
         print(f"[preview] 画面 {sw}x{sh} → プレビュー窓 "
               f"{args.preview_width}x{args.preview_height}(約1/9)", flush=True)
 
-    eng = make_engine(args)
+    eng = make_engine(args, **engine_kw)
     decoder = eng["decoder"]
     # 未受信時はサンプル文字を出す(見た目確認用)
     eng["cfg"].stale_text = args.sample_text

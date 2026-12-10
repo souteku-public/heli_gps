@@ -270,20 +270,32 @@ class StatusSender:
             pass
 
 
-def make_engine(args):
+def make_engine(args, *, make_decoder=None, status_cls=None, ctrl_cls=None):
     """復調・住所・描画・OSC制御をまとめて用意し、current_frame等を返す.
 
     本番送出(app)とプレビュー(preview)で共有する。
+
+    音声4ch(マップ通信データ)用の別アプリ(cosmic_heli)も、描画・送出は
+    ここを使う。差し替えるのは次の3つだけ:
+      make_decoder(args) -> (cfg, decoder)   復調と「どの位置を出すか」
+      status_cls                              制御UIへ送る状態
+      ctrl_cls                                制御UIから受ける設定
     """
+    status_cls = status_cls or StatusSender
+    ctrl_cls = ctrl_cls or OscControl
     short = getattr(args, "addr_style", "full") == "short"
-    cfg = HeliConfig(fs=args.rate, baud=args.baud, channel=args.channel,
-                     geo_mode=args.geo_mode, addr_level=args.addr_level,
-                     datum=getattr(args, "datum", "wgs84"),
-                     stale_timeout=getattr(args, "stale_timeout", 5.0),
-                     hold_timeout=getattr(args, "hold_timeout", 15.0),
-                     drop_pref_suffix=short, drop_muni_suffix=False,
-                     addr_sep="・" if short else "",
-                     addr_suffix_on=not getattr(args, "no_addr_suffix", False))
+    if make_decoder is not None:
+        cfg, decoder = make_decoder(args)
+    else:
+        cfg = HeliConfig(fs=args.rate, baud=args.baud, channel=args.channel,
+                         geo_mode=args.geo_mode, addr_level=args.addr_level,
+                         datum=getattr(args, "datum", "wgs84"),
+                         stale_timeout=getattr(args, "stale_timeout", 5.0),
+                         hold_timeout=getattr(args, "hold_timeout", 15.0),
+                         drop_pref_suffix=short, drop_muni_suffix=False,
+                         addr_sep="・" if short else "",
+                         addr_suffix_on=not getattr(args, "no_addr_suffix", False))
+        decoder = None
     style = SuperStyle(font_size=args.font_size)
     # 住所・時刻・局名の3レイヤ。住所レイヤは style と同一オブジェクトにして、
     # 接頭辞なしの旧OSC名(Fontsize 等)がそのまま住所に効くようにする。
@@ -298,9 +310,10 @@ def make_engine(args):
     if station is not None:                # 未指定なら既定("日本テレビ")のまま
         layers.station_text = station
         layers.station_on = bool(station)
-    decoder = HeliDecoder(cfg)
+    if decoder is None:
+        decoder = HeliDecoder(cfg)
     renderer = SuperRenderer(args.width, args.height, style)
-    status = StatusSender(args.status_host, args.status_port)
+    status = status_cls(args.status_host, args.status_port)
     blank = np.zeros((args.height, args.width, 4), np.uint8)
     cache = {"sig": None, "telop": blank, "frame": blank,
              "text": None, "style_ver": 0}
@@ -309,8 +322,8 @@ def make_engine(args):
         # 見た目/住所の設定が変わった。次フレームで再描画。
         cache["style_ver"] += 1
 
-    ctrl = (OscControl(cfg, style, args.ctrl_port, on_change=mark_dirty,
-                       layers=layers)
+    ctrl = (ctrl_cls(cfg, style, args.ctrl_port, on_change=mark_dirty,
+                     layers=layers)
             if args.osc_control else None)
 
     def current_frame():
@@ -338,8 +351,8 @@ def make_engine(args):
                 current_frame=current_frame)
 
 
-def run(args):
-    eng = make_engine(args)
+def run(args, **engine_kw):
+    eng = make_engine(args, **engine_kw)
     decoder, renderer = eng["decoder"], eng["renderer"]
     ctrl, cache, current_frame = eng["ctrl"], eng["cache"], eng["current_frame"]
 
@@ -458,10 +471,9 @@ def _run_file_mode(args, decoder, renderer, current_frame, cache):
 
     x, fs = read_wav(args.wav, str(args.channel + 1) if args.channels > 1 else "left")
     decoder.cfg.fs = fs
-    # HeliDecoderのpipelineはfsで作成済み。fsが違えば作り直し
+    # 復調器はfsで作成済み。fsが違えば作り直し
     if abs(fs - args.rate) > 1:
-        from nnn_decoder.pipeline import DecoderPipeline
-        decoder._pipe = DecoderPipeline(fs, baud=args.baud)
+        decoder.set_sample_rate(fs)
 
     os.makedirs(args.preview_dir, exist_ok=True)
     block = int(fs * 0.1)  # 100ms刻みで実時間投入

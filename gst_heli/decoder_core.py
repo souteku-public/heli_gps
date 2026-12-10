@@ -64,6 +64,11 @@ class HeliDecoder:
         self._held_text = ""
         self._held_time = 0.0
 
+    def set_sample_rate(self, fs: float) -> None:
+        """サンプリング周波数が変わったとき、復調器を作り直す."""
+        self.cfg.fs = fs
+        self._pipe = DecoderPipeline(fs, baud=self.cfg.baud, datum=self.cfg.datum)
+
     def feed(self, mono: np.ndarray) -> None:
         """1チャンネルぶんの音声サンプル(float)を投入."""
         for pkt in self._pipe.process(np.asarray(mono, dtype=np.float64)):

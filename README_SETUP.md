@@ -193,6 +193,25 @@ heli_gps\
 
 用途に応じてバッチをダブルクリックしてください。**送出本体と制御UIが同時に起動**します。
 
+**アプリは2つあります。ヘリの音声のどちらを使うかで選びます。**
+
+| | **音声3ch（NNN）** | **音声4ch（マップ通信データ）** |
+|---|---|---|
+| 出す位置 | 機体の真下（「○○上空」） | **カメラが見ている場所**（撮影地点） |
+| 使える機体 | NNN系列の全機 | マップシステム搭載機のみ |
+| **V/K出し（Fill/Key）** | `start_heli_gst.bat` | `start_cosmic_gst.bat` |
+| **バーンイン** | `start_heli_burnin.bat` | `start_cosmic_burnin.bat` |
+| PC画面で確認（SDI出力なし） | `start_heli_preview.bat` | `start_cosmic_preview.bat` |
+| 制御UI | `control_ui.py` | `cosmic_ui.py` |
+| 事前準備 | ― | 標高タイル（`build_dem.bat`。`docs/COSMIC_DEM.md`） |
+
+> 2つは**別のアプリ**です。窓の題名・設定ファイル・通信ポートを分けてあるので、
+> 片方の制御UIでもう片方を操作してしまうことはありません。
+> ただし SDI の入力は1つのアプリしか開けないため、**同時には起動できません**。
+> 音声4ch版の操作は `docs/USER_MANUAL.md` §11 を参照してください。
+
+以下は音声3ch（NNN）版の説明です。音声4ch版も出力まわりは同じです。
+
 | バッチ | 内容 | 外部キーヤー |
 |---|---|---|
 | `start_heli_preview.bat` | 入力映像＋テロップを**PC画面で確認**（SDI出力なし・REF不要） | ― |

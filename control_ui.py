@@ -34,6 +34,25 @@ from nnn_decoder.geodesy import deg_to_dms_str
 # 見た目・位置の既定を保存するファイル(control_ui.py と同じ場所)
 CONFIG_PATH = Path(__file__).with_name("ui_settings.json")
 
+# このUIは2つのアプリで共用する。**起動の入口・窓の題名・設定ファイル・
+# 通信ポートを分けてある**ので、取り違えて別のアプリを操作することはない。
+#   nnn    … 音声3ch(NNN)用。control_ui.py から起動
+#   cosmic … 音声4ch(マップ通信データ)用。cosmic_ui.py から起動
+PROFILES = {
+    "nnn": dict(title="ヘリGPS スーパー制御", config="ui_settings.json",
+                ctrl_port=9001, status_port=9002, audio_ch=3),
+    "cosmic": dict(title="マップ通信データ（音声4ch）スーパー制御",
+                   config="ui_settings_cosmic.json",
+                   ctrl_port=9011, status_port=9012, audio_ch=4),
+}
+PROFILE = "nnn"
+
+# 音声4ch用: 出す位置まわりの選択肢と既定
+POS_SOURCE = [("撮影地点（カメラが見ている場所）", "shot"), ("機体位置（真下）", "aircraft")]
+SHOT_FALLBACK = [("機体位置を出す", "aircraft"), ("直前の表示を保つ", "hold"),
+                 ("何も出さない", "blank")]
+SHOT_DEFAULTS = dict(source="shot", fallback="aircraft", suffix="")
+
 
 def _load_settings() -> dict:
     try:
@@ -226,6 +245,12 @@ class ControlUI:
         saved = _load_settings()
         self.L = _layers_from_saved(saved)
         self.A = _addr_from_saved(saved)
+        self.profile = PROFILE
+        self.P = PROFILES[PROFILE]
+        self.S = dict(SHOT_DEFAULTS)      # 音声4ch用: 出す位置の設定
+        if isinstance(saved.get("shot"), dict):
+            self.S.update({k: v for k, v in saved["shot"].items() if k in self.S})
+        self._shot_text = ""
         self.cur = "addr"                 # 配置の矢印キー操作の対象
         self.show_other_fonts = bool(saved.get("font_show_other", False))
         self.theme_mode = saved.get("theme", "light")
@@ -250,7 +275,7 @@ class ControlUI:
             self._pv_renderer = None
         self._pending: dict = {}
         self._themed: list = []           # テーマ切替で塗り直す素のウィジェット
-        root.title("ヘリGPS スーパー制御")
+        root.title(self.P["title"])
         self._maximize()
         self._build()
         self._load_all_widgets()
@@ -345,7 +370,7 @@ class ControlUI:
     def _build_header(self):
         bar = ttk.Frame(self.root)
         bar.pack(side="top", fill="x", padx=10, pady=(8, 2))
-        ttk.Label(bar, text="ヘリGPS スーパー制御", style="H1.TLabel").pack(side="left")
+        ttk.Label(bar, text=self.P["title"], style="H1.TLabel").pack(side="left")
         self.save_btn = ttk.Button(bar, text="既定として保存",
                                    command=self._save_settings)
         self.save_btn.pack(side="right", padx=(8, 0))
@@ -436,17 +461,21 @@ class ControlUI:
                     if v == self.A["level"]), 1)
         self.level_var = self._menu(s, "住所の粒度", ADDRLEVEL, "Addrlevel", idx,
                                     on_extra=self._on_addr_level)
-        fr = self._row(s, "ビットレート")
-        self.baud_var = tk.StringVar(value=BAUD[0][0])
-        cbb = ttk.Combobox(fr, textvariable=self.baud_var, state="readonly",
-                           values=[b[0] for b in BAUD], width=10)
-        cbb.pack(side="left")
-        cbb.bind("<<ComboboxSelected>>",
-                 lambda _e: self.osc.send("/heli/ctrl/Baud",
-                                          {b: v for b, v in BAUD}[self.baud_var.get()]))
-        ttk.Label(fr, text="音声ch").pack(side="left", padx=(12, 4))
+        if self.profile == "cosmic":
+            # マップ通信データは 1200bps 固定(HDLC)。ビットレートの選択は無い
+            fr = self._row(s, "音声ch")
+        else:
+            fr = self._row(s, "ビットレート")
+            self.baud_var = tk.StringVar(value=BAUD[0][0])
+            cbb = ttk.Combobox(fr, textvariable=self.baud_var, state="readonly",
+                               values=[b[0] for b in BAUD], width=10)
+            cbb.pack(side="left")
+            cbb.bind("<<ComboboxSelected>>",
+                     lambda _e: self.osc.send("/heli/ctrl/Baud",
+                                              {b: v for b, v in BAUD}[self.baud_var.get()]))
+            ttk.Label(fr, text="音声ch").pack(side="left", padx=(12, 4))
         # 表示は1始まり(CH1..CH8)。内部/OSCは0始まりに変換して送る。
-        self.audiochan = tk.IntVar(value=3)
+        self.audiochan = tk.IntVar(value=self.P["audio_ch"])
         ttk.Spinbox(fr, from_=1, to=16, textvariable=self.audiochan, width=4,
                     command=lambda: self.osc.send("/heli/ctrl/Audiochan",
                                                   int(self.audiochan.get()) - 1)
@@ -461,8 +490,44 @@ class ControlUI:
             e.bind("<Return>", act)
             ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
                        command=act).pack(side="left", padx=(4, 0))
+        if self.profile == "cosmic":
+            self._build_shot(parent)
         self._build_addr_style(style_parent if style_parent is not None
                                else parent)
+
+    # ---------- 出す位置・手入力(音声4ch用) ----------
+    def _build_shot(self, parent):
+        """撮影地点/機体位置の選択と、手入力。**すべて即時反映**(決定は不要)."""
+        s = self._section(parent, "出す位置・手入力")
+        src_idx = next((i for i, (_l, v) in enumerate(POS_SOURCE)
+                        if v == self.S["source"]), 0)
+        self._menu(s, "出す位置", POS_SOURCE, "Possource", src_idx,
+                   on_extra=lambda v: self.S.__setitem__("source", v))
+        fb_idx = next((i for i, (_l, v) in enumerate(SHOT_FALLBACK)
+                       if v == self.S["fallback"]), 0)
+        self._menu(s, "出せないとき", SHOT_FALLBACK, "Shotfallback",
+                   fb_idx, on_extra=lambda v: self.S.__setitem__("fallback", v))
+
+        fr = self._row(s, "手入力")
+        self.manual_var = tk.StringVar(value="")
+        e = ttk.Entry(fr, textvariable=self.manual_var, width=14)
+        e.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        def send_manual(_e=None):
+            self.osc.send("/heli/ctrl/Manualtext", self.manual_var.get())
+        e.bind("<Return>", send_manual)
+        ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
+                   command=send_manual).pack(side="left", padx=(4, 0))
+
+        self.manualon_var = tk.BooleanVar(value=False)
+
+        def toggle_manual():
+            send_manual()                       # 文字を送ってから切り替える
+            self.osc.send("/heli/ctrl/Manualon",
+                          1 if self.manualon_var.get() else 0)
+        ttk.Checkbutton(s, text="手入力を優先して出す",
+                        variable=self.manualon_var,
+                        command=toggle_manual).pack(anchor="w", pady=(2, 0))
 
     def _build_addr_style(self, parent):
         s = self._section(parent, "住所の見せ方")
@@ -511,10 +576,28 @@ class ControlUI:
                         command=self._on_addr_style).pack(side="left")
 
         # 見本は2行に分けて、列幅を押し広げないようにする
+        if self.profile == "cosmic":
+            self._build_shot_suffix(s)
+
         self.addr_sample_lbl = ttk.Label(s, text="", style="Muted.TLabel",
                                          justify="left")
         self.addr_sample_lbl.pack(anchor="w", padx=2, pady=(4, 2))
         self._update_addr_sample()
+
+    def _build_shot_suffix(self, s):
+        """撮影地点を出しているときの末尾の語(音声4ch用・即時反映)."""
+        fr = self._row(s, "撮影地点の末尾")
+        self.shotsuffix_var = tk.StringVar(value=self.S["suffix"])
+        e = ttk.Entry(fr, textvariable=self.shotsuffix_var, width=8)
+        e.pack(side="left", padx=(4, 0))
+
+        def send_suffix(_e=None):
+            self.S["suffix"] = self.shotsuffix_var.get()
+            self.osc.send("/heli/ctrl/Shotsuffix", self.S["suffix"])
+        e.bind("<Return>", send_suffix)
+        ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
+                   command=send_suffix).pack(side="left", padx=(4, 0))
+        ttk.Label(fr, text="例: 付近", style="Muted.TLabel").pack(side="left", padx=8)
 
     def _on_addr_level(self, _v=None):
         self.A["level"] = self._level_value()
@@ -909,12 +992,21 @@ class ControlUI:
         self.osc.send("/heli/ctrl/Addrsuffix", a["suffix"])
         self.osc.send("/heli/ctrl/Addrsuffixon", 1 if a["suffixon"] else 0)
         self.osc.send("/heli/ctrl/Addroffshoredrop", 1 if a["offshoredrop"] else 0)
+        if self.profile == "cosmic":
+            self.osc.send("/heli/ctrl/Possource", self.S["source"])
+            self.osc.send("/heli/ctrl/Shotfallback", self.S["fallback"])
+            self.osc.send("/heli/ctrl/Shotsuffix", self.S["suffix"])
+            # 手入力は**起動時は必ずOFF**。前回の文字が残ったまま放送に
+            # 出てしまうのを防ぐ(手入力の状態は保存もしない)。
+            if not getattr(self, "manualon_var", None) or not self.manualon_var.get():
+                self.osc.send("/heli/ctrl/Manualon", 0)
 
     # ---------- 設定の保存・呼出 ----------
     def _collect_settings(self) -> dict:
         return {
             "layers": {k: dict(v) for k, v in self.L.items()},
             "addr": dict(self.A),
+            "shot": dict(self.S),
             "font_show_other": bool(self.show_other_fonts),
             "theme": self.theme_mode,
             "ui_scale": float(self.ui_scale),
@@ -1371,7 +1463,7 @@ class ControlUI:
             self.info_lbl.config(text=f"緯度 {lat:.6f}  経度 {lon:.6f}  高度 {alt:.0f}m")
             self._dms_text = (f"DMS  緯度 {deg_to_dms_str(lat)}  "
                               f"経度 {deg_to_dms_str(lon)}")
-            self.dms_lbl.config(text=f"{self._dms_text}　｜　{self._fix_text}")
+            self._refresh_dms()
             if self.map_win is not None and self.map_win.alive():
                 try:
                     self.map_win.update_position(lat, lon, self.super_text)
@@ -1387,14 +1479,45 @@ class ControlUI:
             fix = {0: "正常", 1: "バックアップ", 2: "使用不能"}.get(args[1], "?")
             sats = "--" if args[2] < 0 else args[2]
             self._fix_text = f"測位 {fix}  衛星 {sats}"
+            self._refresh_dms()
+        elif a == "/heli/shot" and len(args) >= 6:
+            self._shot_text = self._describe_shot(*args[:6])
+            self._refresh_dms()
+
+    def _refresh_dms(self):
+        """状態帯の右端。音声4ch用では「いま何の位置を出しているか」を出す."""
+        if self.profile == "cosmic" and self._shot_text:
+            self.dms_lbl.config(text=self._shot_text)
+        else:
             self.dms_lbl.config(text=f"{self._dms_text}　｜　{self._fix_text}")
 
+    @staticmethod
+    def _describe_shot(kind, quality, depression, error_m, station, reason) -> str:
+        why = (reason or "").split("(")[0].split("。")[0][:28]
+        if kind == "manual":
+            head = "【手入力を表示中】"
+        elif kind == "shot":
+            head = (f"撮影地点を表示中  俯角{depression:.0f}°・"
+                    f"誤差 約{error_m:.0f}m")
+        elif kind == "aircraft":
+            head = "機体位置を表示中" + (f"（撮影地点は不採用: {why}）" if why else "")
+        elif kind == "hold":
+            head = "直前の表示を保持中" + (f"（{why}）" if why else "")
+        else:
+            head = "表示なし" + (f"（{why}）" if why else "")
+        return head + (f"　｜　機体 {station}" if station else "")
 
-def main():
-    ap = argparse.ArgumentParser(description="ヘリGPS スーパー制御UI")
+
+def main(profile: str = "nnn"):
+    global PROFILE, CONFIG_PATH
+    PROFILE = profile
+    prof = PROFILES[profile]
+    CONFIG_PATH = Path(__file__).with_name(prof["config"])
+    ap = argparse.ArgumentParser(description=prof["title"])
     ap.add_argument("--td-host", default="127.0.0.1")
-    ap.add_argument("--ctrl-port", type=int, default=9001)
-    ap.add_argument("--status-port", type=int, default=9002)
+    ap.add_argument("--ctrl-port", type=int, default=prof["ctrl_port"])
+    ap.add_argument("--status-port", type=int, default=prof["status_port"])
+    ap.add_argument("--screenshot", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
     osc = OscClient(args.td_host, args.ctrl_port, args.status_port)
     root = tk.Tk()
@@ -1406,8 +1529,17 @@ def main():
                 float(saved.get("ui_scale", 2.0)))
         except Exception:
             root._palette = None
-    ControlUI(root, osc)
+    ui = ControlUI(root, osc)
     root.protocol("WM_DELETE_WINDOW", lambda: (osc.close(), root.destroy()))
+    if args.screenshot:                      # 画面確認用(開発時)
+        root.geometry("1920x1080+0+0")       # WMの無い仮想画面では最大化できない
+
+        def grab():
+            from PIL import ImageGrab
+            root.update()
+            ImageGrab.grab().save(args.screenshot)
+            osc.close(); root.destroy()
+        root.after(2500, grab)
     root.mainloop()
 
 
