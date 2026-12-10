@@ -639,3 +639,67 @@ def test_live_probe_never_builds_an_sdi_output():
     assert "decklinkaudiosrc" in made["cmd"] and "channels=8" in made["cmd"]
     assert "decklinkvideosink" not in made["cmd"]
     assert "decklinkaudiosink" not in made["cmd"]
+
+
+# ---------------- 読めないときの診断 ----------------
+
+
+def _report_text(x):
+    from cosmic_decoder.probe import report, run_trials
+    tr = run_trials(x, 48000.0)
+    lines = []
+    report(x, 48000.0, tr, out=lines.append,
+           bits_total=tr[0].bits_total, bits_flips=tr[0].bits_flips)
+    return "\n".join(lines)
+
+
+def test_alternating_idle_pattern_is_recognised():
+    """1010…の空送りだけの信号を、データ無しと見抜くこと.
+
+    実機で「強い周波数成分 1500 / 2098 / 902Hz・電文0件」という結果が出た。
+    MSK 1200/1800Hz で 1010… を送るとちょうどこの3本になる。
+    """
+    from cosmic_decoder.probe import dominant_tones
+    from nnn_decoder.modulator import msk_modulate
+    x = msk_modulate([1, 0] * 6000, 48000, 1200) * 0.3
+    tones = sorted(round(f, -2) for f in dominant_tones(x, 48000.0))
+    assert tones == [900, 1500, 2100]
+    text = _report_text(x)
+    assert "1010" in text and "データが載っていない" in text
+    assert "55h=100%" in text
+    assert '":MOD" 0 回' in text
+
+
+def test_frames_with_unexpected_length_are_shown_in_hex():
+    """目印はあるのに長さが仕様書と違う電文は、実物を16進で示すこと."""
+    from nnn_decoder.modulator import msk_modulate
+    bits = [1] * 200
+    for _ in range(8):
+        good = make_mod()
+        odd = good[:50] + b"\x12\x34\x56\x78" + good[50:]     # 56バイトの電文
+        for b in odd:
+            bits += _bits_for(b, 8, "none")
+        bits += [1] * 40
+    text = _report_text(msk_modulate(bits, 48000, 1200))
+    assert "目印は見つかっています" in text
+    assert "3A 4D 4F 44" in text                               # ":MOD" の16進
+    assert "最多 56 バイト" in text
+
+
+def test_live_probe_saves_recent_audio(tmp_path):
+    import wave
+    from cosmic_decoder.probe_live import LiveProbe
+    probe = LiveProbe(48000.0, 4, 0)
+    with pytest.raises(OSError):
+        probe.save_audio(str(tmp_path))                        # まだ音声なし
+    m = np.zeros((48000 * 2, 8))
+    m[:, 3] = 0.25
+    for _ in range(20):                                        # 40秒ぶん流す
+        _feed(probe, m)
+    path = probe.save_audio(str(tmp_path))
+    with wave.open(path) as w:
+        assert w.getnchannels() == 1 and w.getframerate() == 48000
+        secs = w.getnframes() / 48000
+        data = np.frombuffer(w.readframes(100), "<i2")
+    assert 29.0 <= secs <= 31.0                                # 直近30秒だけ
+    assert abs(int(data[0]) - int(0.25 * 32767)) <= 1

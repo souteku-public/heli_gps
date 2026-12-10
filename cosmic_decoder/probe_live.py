@@ -34,6 +34,8 @@ class LiveProbe:
     """取り込んだ多チャンネル音声を受け取り、判定を進める(スレッドセーフ)."""
 
     MAX_NNN = 20000
+    #: 「音声を保存」で書き出せる直近の長さ[秒]
+    KEEP_SECONDS = 30.0
 
     def __init__(self, fs: float = 48000.0, channel: int = 4,
                  nnn_channel: int = 3, dem=None):
@@ -59,6 +61,8 @@ class LiveProbe:
     def _reset_locked(self) -> None:
         from nnn_decoder.pipeline import DecoderPipeline
         self.prober = Prober(self.fs)
+        self._recent: list[np.ndarray] = []      # 直近の音声(マップch)
+        self._recent_len = 0
         self._nnn_pipe = DecoderPipeline(self.fs, baud=1200)
         self._nnn_samples = 0
         self.nnn: list = []
@@ -74,13 +78,42 @@ class LiveProbe:
             self.blocks += 1
             self.last_audio = time.monotonic()
             if 1 <= self.channel <= nch:
-                self.prober.feed(m[:, self.channel - 1])
+                x = m[:, self.channel - 1]
+                self.prober.feed(x)
+                self._recent.append(x.copy())
+                self._recent_len += len(x)
+                keep = int(self.KEEP_SECONDS * self.fs)
+                while self._recent and self._recent_len - len(self._recent[0]) >= keep:
+                    self._recent_len -= len(self._recent.pop(0))
             if 1 <= self.nnn_channel <= nch and self.nnn_channel != self.channel:
                 now = self._nnn_samples / self.fs
                 for p in self._nnn_pipe.process(m[:, self.nnn_channel - 1]):
                     self.nnn.append((now, p))
                 del self.nnn[:max(0, len(self.nnn) - self.MAX_NNN)]
             self._nnn_samples += len(m)
+
+    def save_audio(self, folder: str = HERE) -> str:
+        """直近の音声(マップch・最大30秒)をWAVに保存してパスを返す.
+
+        読めない原因を調べるための材料。モノラル16bitで約3MB。
+        """
+        import wave
+        with self._lock:
+            x = (np.concatenate(self._recent) if self._recent
+                 else np.zeros(0))
+            ch = self.channel
+        if len(x) == 0:
+            raise OSError("まだ音声が届いていません")
+        name = datetime.datetime.now().strftime(
+            f"probe_audio_ch{ch}_%Y%m%d_%H%M%S.wav")
+        path = os.path.join(folder, name)
+        pcm = (np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(int(self.fs))
+            w.writeframes(pcm.tobytes())
+        return path
 
     def snapshot(self) -> dict:
         """現時点の判定をまとめて返す."""
@@ -89,7 +122,9 @@ class LiveProbe:
             lines: list[str] = []
             report(self.prober.head_audio(), self.fs, trials, dem=self.dem,
                    nnn=self.nnn or None, out=lines.append,
-                   duration=self.prober.duration, peak=self.prober.peak)
+                   duration=self.prober.duration, peak=self.prober.peak,
+                   bits_total=self.prober.bits_total,
+                   bits_flips=self.prober.bits_flips)
             best, sure = framing_verdict(trials)
             alt, alt_why = altitude_verdict(best, self.dem, self.nnn)
             return dict(
@@ -127,7 +162,12 @@ def save_result(snap: dict, settings: str, folder: str = HERE) -> str:
     with open(path, "w", encoding="utf-8") as f:
         f.write("コスミック マップ通信データ 確認結果\n")
         f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S") + "\n")
-        f.write(settings + "\n\n" + a + "\n" + b + "\n")
+        f.write(settings + "\n")
+        lv = snap.get("levels") or []
+        f.write("音声レベル: " + "  ".join(f"CH{i} {v:.3f}" for i, v in
+                                        enumerate(lv, 1)) + "\n")
+        f.write(f"NNN(GPS)の復調: {snap.get('nnn_packets', 0)} 件\n")
+        f.write("\n" + a + "\n" + b + "\n")
         if snap["altitude"] != "不明":
             f.write("  根拠: " + snap["altitude_why"] + "\n")
         f.write("\n" + snap["text"] + "\n")
@@ -212,7 +252,7 @@ def run_gui(probe: LiveProbe, args, status: dict, on_close) -> None:
     ttk.Spinbox(ctl, from_=0, to=16, width=4, textvariable=nn_var, font=("", 13),
                 command=apply_channels).pack(side="left", padx=(6, 18))
     ttk.Button(ctl, text="最初からやり直す", command=probe.reset).pack(side="left")
-    msg = ttk.Label(ctl, text="", font=("", 12))
+    msg = ttk.Label(root, text="", font=("", 11), padding=(10, 2))
 
     def do_save():
         settings = (f"マップ通信データ ch{probe.channel} / NNN ch{probe.nnn_channel}"
@@ -223,8 +263,16 @@ def run_gui(probe: LiveProbe, args, status: dict, on_close) -> None:
         except OSError as e:
             msg.config(text=f"保存できません: {e}")
 
+    def do_save_audio():
+        try:
+            msg.config(text=f"音声を保存しました: {probe.save_audio()}")
+        except OSError as e:
+            msg.config(text=f"保存できません: {e}")
+
     ttk.Button(ctl, text="結果を保存", command=do_save).pack(side="left", padx=8)
-    msg.pack(side="left", padx=8)
+    ttk.Button(ctl, text="音声を保存(直近30秒)",
+               command=do_save_audio).pack(side="left")
+    msg.pack(fill="x")
 
     lbl_lv = ttk.Label(root, text="", font=mono, padding=(10, 8))
     lbl_lv.pack(fill="x")

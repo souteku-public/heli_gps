@@ -47,6 +47,7 @@ FRAMINGS = [
     ("7E1", 7, "even"), ("7O1", 7, "odd"),
 ]
 _REV8 = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
+TERM_BYTES = b"\x0d\x0a"
 
 
 @dataclass
@@ -61,6 +62,8 @@ class Trial:
     msb_first: bool
     packets: list = field(default_factory=list)    # [(時刻[s], MapPacket)]
     errors: int = 0
+    chars: int = 0                                 # UARTとして成立した文字数
+    raw: bytearray = field(default_factory=bytearray)   # 復号バイト列(先頭ぶん)
 
     @property
     def label(self) -> str:
@@ -104,6 +107,8 @@ class Prober:
     HEAD_SECONDS = 20.0
     #: 構成ごとに保持する電文の上限(長時間まわしてもメモリを食わないように)
     MAX_PACKETS = 20000
+    #: 構成ごとに保持する復号バイト列の上限(読めないときの中身の調査用)
+    MAX_RAW = 200_000
 
     def __init__(self, fs: float, baud: int = 1200):
         self.fs = float(fs)
@@ -113,6 +118,11 @@ class Prober:
         self._head_len = 0
         self.trials: list[Trial] = []
         self._chains = []
+        # 先頭の復調器(MSK 1200/1800・正極性)のビット列の性質
+        self.bits_total = 0
+        self.bits_flips = 0          # 隣のビットと値が違った回数
+        self.bits_ones = 0
+        self._last_bit = None
         for tname, fm, fsp in TONE_SETS:
             for invert in (False, True):
                 dem = MSKDemodulator(self.fs, baud=baud, f_mark=fm,
@@ -142,14 +152,26 @@ class Prober:
         if self._head_len < self.HEAD_SECONDS * self.fs:
             self._head.append(x.copy())
             self._head_len += len(x)
-        for dem, sets in self._chains:
+        for ci, (dem, sets) in enumerate(self._chains):
             bits = dem.process(x)
             if not bits:
                 continue
+            if ci == 0:
+                prev = self._last_bit
+                for b in bits:
+                    if prev is not None and b != prev:
+                        self.bits_flips += 1
+                    prev = b
+                self._last_bit = prev
+                self.bits_total += len(bits)
+                self.bits_ones += sum(bits)
             for t, uart, parser in sets:
                 data = bytes(c.value for c in uart.process(list(bits)))
                 if t.msb_first:
                     data = data.translate(_REV8)
+                t.chars += len(data)
+                if len(t.raw) < self.MAX_RAW:
+                    t.raw += data[:self.MAX_RAW - len(t.raw)]
                 for pkt in parser.feed(data):
                     t.packets.append((now, pkt))
                 if len(t.packets) > self.MAX_PACKETS:
@@ -168,7 +190,87 @@ def run_trials(x: np.ndarray, fs: float, baud: int = 1200,
     block = max(1, int(fs * block_s))
     for i in range(0, len(x), block):
         pr.feed(x[i:i + block])
-    return pr.ranked()
+    ranked = pr.ranked()
+    for t in ranked:                         # report() へ渡すための控え
+        t.bits_total, t.bits_flips = pr.bits_total, pr.bits_flips
+    return ranked
+
+
+def describe_stream(trials: list[Trial], duration: float, *,
+                    bits_total: int = 0, bits_flips: int = 0,
+                    out=print) -> None:
+    """電文が読めないときに、信号の中身から原因の手掛かりを出す.
+
+    見るのは3点:
+      * ビット列がほぼ交互(1010…)か → データの無い空送り(同期パターン)
+      * UARTとして成立する文字がどれだけ出ているか、どんな値が多いか
+      * ":MOD" / ":ANC" の目印があるか → あるのに読めないなら
+        **電文の長さや中身が仕様書と違う**(その場合は実物を16進で表示)
+    """
+    out("")
+    out("■ 信号の中身(読めない原因の手掛かり)")
+    if bits_total > 200:
+        flip = bits_flips / max(1, bits_total - 1)
+        out(f"   ビットの交互率 {flip * 100:.0f}%  (MSK 1200/1800Hz として復調。"
+            "乱数的なデータなら50%前後)")
+        if flip > 0.9:
+            out("   → ほぼ 1010… の繰り返しです。同期用の空送り(プリアンブル/55h)で、")
+            out("     **この区間にはデータが載っていない**可能性が高い")
+        elif flip < 0.1:
+            out("   → ほぼ変化がありません。無変調のトーンか、変調方式が違います")
+    cand = [t for t in trials if t.chars > 0]
+    if not cand:
+        out("   UARTとして成立する文字が1つも出ていません"
+            "(変調方式かボーレートが違う可能性)")
+        return
+
+    def sig(t: Trial) -> int:
+        return t.raw.count(b":MOD") + t.raw.count(b":ANC")
+
+    cand.sort(key=lambda t: (sig(t), t.chars), reverse=True)
+    for t in cand[:4]:
+        n = len(t.raw)
+        top = sorted(((t.raw.count(bytes([v])), v) for v in set(t.raw)),
+                     reverse=True)[:3]
+        tops = " ".join(f"{v:02X}h={c * 100 // max(1, n)}%" for c, v in top)
+        out(f"   {t.label}")
+        out(f"      文字 {t.chars} 個 (毎秒 {t.chars / max(duration, 1e-6):.0f})"
+            f"  多い値: {tops}")
+        out(f"      目印  \":MOD\" {t.raw.count(b':MOD')} 回  \":ANC\" "
+            f"{t.raw.count(b':ANC')} 回  CR LF {t.raw.count(TERM_BYTES)} 回")
+    best = cand[0]
+    if sig(best) == 0:
+        out("   → どの構成でも \":MOD\" / \":ANC\" の目印が見つかりません。")
+        out("     データが載っていない区間か、変調・符号化が想定と違います。")
+        out("     「音声を保存」で録った音声があれば、こちらで詳しく調べられます")
+        return
+    out(f"   → 目印は見つかっています({best.label})。")
+    out("     **電文の長さか中身が仕様書(52/100バイト・BCD)と違う**可能性。実物:")
+    raw = bytes(best.raw)
+    pos, shown, gaps, lens = 0, 0, [], []
+    prev = None
+    while True:
+        i = min((k for k in (raw.find(b":MOD", pos), raw.find(b":ANC", pos))
+                 if k >= 0), default=-1)
+        if i < 0:
+            break
+        if prev is not None:
+            gaps.append(i - prev)
+        j = raw.find(TERM_BYTES, i)
+        if j >= 0:
+            lens.append(j + 2 - i)
+        if shown < 3:
+            chunk = raw[i:i + 64]
+            out("       " + " ".join(f"{b:02X}" for b in chunk[:32]))
+            out("       " + " ".join(f"{b:02X}" for b in chunk[32:]))
+            shown += 1
+        prev, pos = i, i + 4
+    if lens:
+        common = max(set(lens), key=lens.count)
+        out(f"     先頭から CR LF までの長さ: 最多 {common} バイト"
+            f" (仕様書では MOD=52 / ANC=100)")
+    if gaps:
+        out(f"     目印どうしの間隔: 最多 {max(set(gaps), key=gaps.count)} バイト")
 
 
 def judge_altitude(diffs: list[float]) -> tuple[str, str]:
@@ -245,7 +347,8 @@ def _fmt_range(vals, unit="", nd=0) -> str:
 
 def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
            nnn: list | None = None, out=print, duration: float | None = None,
-           peak: float | None = None) -> Trial | None:
+           peak: float | None = None, bits_total: int = 0,
+           bits_flips: int = 0) -> Trial | None:
     """判定結果を表示する。採用した構成(読めなければ None)を返す.
 
     x はトーンの見当をつけるための音声(生取り込みでは先頭部分だけ渡し、
@@ -270,6 +373,9 @@ def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
         out("   ・チャンネルが違う(--channel を変えて試す)")
         out("   ・変調方式が想定と違う(上の「強い周波数成分」を確認)")
         out("   ・レベルが低すぎる/信号が入っていない")
+        out("   ・その区間にデータが載っていない(機体側の装置が送信していない)")
+        describe_stream(trials, dur, bits_total=bits_total,
+                        bits_flips=bits_flips, out=out)
         return None
     second = len(trials[1].packets) if len(trials) > 1 else 0
     out("")
@@ -393,7 +499,9 @@ def main(argv=None) -> int:
 
     print(f"ファイル: {args.input}  チャンネル {args.channel}")
     trials = run_trials(x, fs, baud=args.baud)
-    best = report(x, fs, trials, dem=dem, nnn=nnn)
+    best = report(x, fs, trials, dem=dem, nnn=nnn,
+                  bits_total=getattr(trials[0], 'bits_total', 0),
+                  bits_flips=getattr(trials[0], 'bits_flips', 0))
     return 0 if best else 1
 
 
