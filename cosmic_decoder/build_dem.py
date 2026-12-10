@@ -48,6 +48,20 @@ from .dem import (MESH5_TILE, MeshElevation, mesh1_of, mesh5_cell,
 
 URL = ("https://nlftp.mlit.go.jp/ksj/gml/data/G04-d/G04-d-11/"
        "G04-d-11_{mesh:04d}-jgd_GML.zip")
+PAGE = "https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-G04-d.html"
+TERMS = "https://nlftp.mlit.go.jp/ksj/other/agreement.html"
+
+#: 地域の選択肢 (名称, 南緯度, 西経度, 北緯度, 東経度)。広めに取ってある。
+REGIONS = [
+    ("関東・甲信越", 34.5, 137.3, 38.6, 141.0),
+    ("北海道", 41.3, 139.3, 45.6, 145.9),
+    ("東北", 36.7, 139.1, 41.6, 142.1),
+    ("東海・北陸", 34.5, 135.9, 37.9, 139.2),
+    ("近畿", 33.4, 134.2, 35.8, 136.9),
+    ("中国・四国", 32.7, 130.8, 35.7, 134.8),
+    ("九州", 30.9, 128.5, 34.8, 132.1),
+    ("沖縄", 24.0, 122.9, 27.9, 131.4),
+]
 ZIP_RE = re.compile(r"G04-d-\d+_(\d{4})-jgd", re.I)
 CODE_FIELD, ELEV_FIELD = "G04d_001", "G04d_002"     # メッシュコード / 平均標高
 
@@ -141,6 +155,101 @@ def download(mesh1: int, src_dir: str, out_dir: str, log=print) -> str | None:
     return dst
 
 
+def available_meshes() -> set[int] | None:
+    """配布元に存在する1次メッシュの一覧(陸のあるメッシュ)。取れなければ None."""
+    try:
+        with urllib.request.urlopen(PAGE, timeout=60) as r:
+            html = r.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError):
+        return None
+    found = {int(m) for m in re.findall(r"G04-d-\d+_(\d{4})-jgd_GML\.zip", html)}
+    return found or None
+
+
+def fetch_and_convert(meshes: list[int], src: str, out: str, log=print) -> int:
+    """1次メッシュの一覧を取得して変換する。成功した枚数を返す."""
+    done = 0
+    for i, m in enumerate(meshes):
+        fresh = not os.path.exists(
+            os.path.join(src, f"G04-d-11_{m:04d}-jgd_GML.zip"))
+        log(f"[{i + 1}/{len(meshes)}] 1次メッシュ {m:04d}")
+        z = download(m, src, out, log)
+        if z and convert(z, out, log) is not None:
+            done += 1
+        if fresh and i + 1 < len(meshes):
+            time.sleep(1.0)                          # 配布元への配慮
+    return done
+
+
+def interactive(src: str, out: str, ask=input, log=print) -> int:
+    """地域を選んでもらい、取得から変換まで行う(build_dem.bat から呼ぶ)."""
+    log("=" * 64)
+    log("  標高データ(国土数値情報 標高・傾斜度5次メッシュ)の取得")
+    log("=" * 64)
+    log("  撮影地点の計算に使う標高データを、国土交通省の")
+    log("  「国土数値情報ダウンロードサイト」から取得して変換します。")
+    log("  (インターネット接続が必要です。1地域で数分かかります)")
+    log("")
+    for i, (name, *_b) in enumerate(REGIONS, 1):
+        log(f"   {i}) {name}")
+    log(f"   {len(REGIONS) + 1}) 全国(約170枚・500MB前後。時間がかかります)")
+    log("   0) 緯度経度で範囲を指定する")
+    log("")
+    sel = ask("  番号を入力してください(複数はカンマ区切り。例: 1,3): ").strip()
+    if not sel:
+        log("  何も選ばれませんでした。")
+        return 1
+    meshes: set[int] = set()
+    everything = False
+    try:
+        for tok in sel.replace("、", ",").replace(" ", ",").split(","):
+            if not tok:
+                continue
+            n = int(tok)
+            if n == 0:
+                v = ask("  南端の緯度 西端の経度 北端の緯度 東端の経度 "
+                        "(例: 34.8 138.0 37.2 141.0): ").split()
+                meshes.update(meshes_in_bbox(*(float(x) for x in v)))
+            elif n == len(REGIONS) + 1:
+                everything = True
+            else:
+                meshes.update(meshes_in_bbox(*REGIONS[n - 1][1:]))
+    except (ValueError, IndexError, TypeError):
+        log("  入力を読み取れませんでした。もう一度実行してください。")
+        return 1
+
+    log("")
+    log("  配布元の一覧を確認しています…")
+    avail = available_meshes()
+    if avail is None:
+        log("  [NG] 配布元に接続できません。")
+        log("       このPCがインターネットにつながっていない場合は、別のPCで")
+        log(f"       {PAGE}")
+        log("       から必要な地域の ZIP を取得し、次のフォルダに置いてから")
+        log("       もう一度このバッチを実行してください:")
+        log(f"       {src}")
+        return 1
+    target = sorted(avail if everything else (meshes & avail))
+    if not target:
+        log("  選んだ範囲に標高データがありません(海だけの範囲)。")
+        return 1
+    log(f"  {len(target)} 枚 (約 {len(target) * 3.5:.0f} MB) を取得します。")
+    log("  データの利用には国土数値情報ダウンロードサイトの利用規約が適用されます:")
+    log(f"    {TERMS}")
+    log("  出典の書き方は docs/COSMIC_DEM.md §4 を参照してください。")
+    if ask("  利用規約に同意して取得しますか? [y/N]: ").strip().lower() \
+            not in ("y", "yes"):
+        log("  中止しました。")
+        return 1
+    done = fetch_and_convert(target, src, out, log)
+    log("")
+    log(f"  完了: {done}/{len(target)} 枚を {out} に作成しました。")
+    if done < len(target):
+        log("  取得できなかったものがあります。もう一度実行すると、")
+        log("  取得済みのぶんは飛ばして続きから行います。")
+    return 0 if done else 1
+
+
 def meshes_in_bbox(lat0: float, lon0: float, lat1: float, lon1: float) -> list[int]:
     out = []
     p0, p1 = sorted((math.floor(lat0 * 1.5), math.floor(lat1 * 1.5)))
@@ -165,6 +274,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=os.path.join(here, "dem"))
     ap.add_argument("--src", default=os.path.join(here, "dem_src"),
                     help="取得した ZIP の保存先")
+    ap.add_argument("--auto", action="store_true",
+                    help="dem_src に ZIP があれば変換し、無ければ地域を選んで取得する"
+                         "(build_dem.bat 用)")
     ap.add_argument("--check", nargs=2, type=float, metavar=("緯度", "経度"),
                     help="変換済みタイルからその地点の標高を引いて表示")
     args = ap.parse_args(argv)
@@ -175,6 +287,19 @@ def main(argv=None) -> int:
         print(f"({lat}, {lon}) 1次メッシュ {mesh1_of(lat, lon):04d}: "
               + ("タイルがありません" if e is None else f"標高 {e:.1f} m"))
         return 0 if e is not None else 1
+
+    if args.auto:
+        zips = [z for z in glob.glob(os.path.join(args.src, "*.zip"))
+                if ZIP_RE.search(os.path.basename(z))]
+        have = MeshElevation(args.out).available()
+        if zips and not have:
+            # 手で置いた ZIP がある(オフラインのPC向けの手順) → それを変換
+            args.from_zip = args.src
+        else:
+            if have:
+                n = len(glob.glob(os.path.join(args.out, "dem5_*.npz")))
+                print(f"すでに標高タイルが {n} 枚あります。地域を追加できます。\n")
+            return interactive(args.src, args.out)
 
     done = 0
     if args.from_zip:
@@ -194,14 +319,7 @@ def main(argv=None) -> int:
             print("--bbox か --mesh で範囲を指定してください")
             return 1
         print(f"1次メッシュ {len(meshes)} 枚を取得して変換します → {args.out}")
-        for i, m in enumerate(meshes):
-            fresh = not os.path.exists(
-                os.path.join(args.src, f"G04-d-11_{m:04d}-jgd_GML.zip"))
-            z = download(m, args.src, args.out)
-            if z and convert(z, args.out) is not None:
-                done += 1
-            if fresh and i + 1 < len(meshes):
-                time.sleep(1.0)                      # 配布元への配慮
+        done = fetch_and_convert(meshes, args.src, args.out)
     else:
         ap.print_help()
         return 1

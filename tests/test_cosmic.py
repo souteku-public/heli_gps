@@ -808,3 +808,77 @@ def test_live_probe_headline_for_hdlc_with_ground_altitude():
     a, b = headline(snap)
     assert "HDLC(AX.25)・NRZI" in a and "確定" in a
     assert "標高" in b                                  # 42m と地面40m → 標高
+
+
+# ---------------- 標高データの取得(build_dem.bat の対話) ----------------
+
+
+def _fake_site(monkeypatch, tmp_path, avail, fetched):
+    """配布元への通信を差し替える(テストはネットワークに出ない)."""
+    from cosmic_decoder import build_dem
+
+    def fake_download(mesh1, src, out, log=print):
+        fetched.append(mesh1)
+        z = tmp_path / f"G04-d-11_{mesh1:04d}-jgd_GML.zip"
+        _g04d_zip(z, mesh1, lambda r, c: 100.0)
+        return str(z)
+
+    monkeypatch.setattr(build_dem, "available_meshes", lambda: avail)
+    monkeypatch.setattr(build_dem, "download", fake_download)
+    monkeypatch.setattr(build_dem.time, "sleep", lambda s: None)
+    return build_dem
+
+
+def test_build_dem_menu_downloads_only_existing_meshes(monkeypatch, tmp_path):
+    """地域を選ぶと、その範囲のうち配布元にあるメッシュだけを取得すること."""
+    fetched = []
+    bd = _fake_site(monkeypatch, tmp_path, {5339, 5340, 6441}, fetched)
+    answers = iter(["1", "y"])                       # 関東・甲信越 → 同意
+    lines = []
+    rc = bd.interactive(str(tmp_path / "src"), str(tmp_path / "dem"),
+                        ask=lambda q: next(answers), log=lines.append)
+    assert rc == 0
+    assert fetched == [5339, 5340]                   # 北海道の 6441 は対象外
+    from cosmic_decoder import MeshElevation
+    assert MeshElevation(str(tmp_path / "dem")).elevation(35.7, 139.7) is not None
+    text = "\n".join(lines)
+    assert "利用規約" in text and "2 枚" in text
+
+
+def test_build_dem_menu_requires_consent(monkeypatch, tmp_path):
+    fetched = []
+    bd = _fake_site(monkeypatch, tmp_path, {5339}, fetched)
+    answers = iter(["1", "n"])
+    assert bd.interactive(str(tmp_path / "s"), str(tmp_path / "d"),
+                          ask=lambda q: next(answers), log=lambda s: None) == 1
+    assert fetched == []                             # 同意が無ければ取得しない
+
+
+def test_build_dem_menu_explains_offline_procedure(monkeypatch, tmp_path):
+    """配布元に繋がらないとき、別のPCで取得して置く手順を案内すること."""
+    bd = _fake_site(monkeypatch, tmp_path, None, [])
+    lines = []
+    answers = iter(["1"])
+    rc = bd.interactive(str(tmp_path / "s"), str(tmp_path / "d"),
+                        ask=lambda q: next(answers), log=lines.append)
+    assert rc == 1
+    text = "\n".join(lines)
+    assert "接続できません" in text and "別のPC" in text and "KsjTmplt-G04-d" in text
+
+
+def test_build_dem_auto_converts_hand_placed_zips(tmp_path):
+    """dem_src に ZIP を手で置いた場合(オフラインのPC)は、そのまま変換すること."""
+    from cosmic_decoder import MeshElevation
+    from cosmic_decoder.build_dem import main
+    src, out = tmp_path / "dem_src", tmp_path / "dem"
+    src.mkdir()
+    _g04d_zip(src / "G04-d-11_5339-jgd_GML.zip", 5339, lambda r, c: 50.0)
+    assert main(["--auto", "--src", str(src), "--out", str(out)]) == 0
+    assert MeshElevation(str(out)).available()
+
+
+def test_build_dem_bat_runs_the_guided_mode():
+    import pathlib as _p
+    t = (_p.Path(__file__).resolve().parent.parent / "build_dem.bat").read_text(
+        encoding="utf-8")
+    assert "cosmic_decoder.build_dem --auto" in t
