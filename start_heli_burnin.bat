@@ -20,11 +20,20 @@ set "OUTDEV=0"
 set "AVOFFSET=0"
 rem COMPFORMAT = colour path used when compositing the super.
 rem   auto  (default) keeps the input colour untouched: the pass-through
-rem         picture comes out identical to what came in, super-white and
-rem         all. Picks A422, or AYUV on older GStreamer.
+rem         picture comes out bit-identical to what came in, super-white
+rem         and all (AYUV, no chroma resampling). It is also the lightest.
 rem   Change this only if asked to - an empty value lets GStreamer decide,
 rem   which goes via RGB and clips white (235) and shifts colour.
 set "COMPFORMAT=auto"
+rem MARGIN = time allowance for the burn-in output (stutter vs delay).
+rem   normal (default) in-to-out delay about 140 ms (4 frames).
+rem   high   use this if the sender window keeps printing lines that
+rem          start with "[late]" (frames that missed their output slot).
+rem          Adds about 53 ms more delay.
+rem   low    the old behaviour: least delay (about 87 ms) but stutters
+rem          as soon as the PC is a little busy.
+rem   Video and audio are delayed by the same amount - lip sync is kept.
+set "MARGIN=normal"
 rem EXTRA: optional flags.
 rem   By default the input stays 1080i - the picture is NOT touched.
 rem   The super is marked interlaced so both compositor inputs match.
@@ -45,7 +54,7 @@ echo Starting sender (BURN-IN: input video+audio with super, single SDI out)...
 start "HeliGPS Burn-in" cmd /k python -m gst_heli.app --source decklink --output decklink ^
     --output-mode burnin --osc-control --channel %CHANNEL% --mode %MODE% --vmode %VMODE% ^
     --in-device %INDEV% --out-device %OUTDEV% --av-offset-ms %AVOFFSET% ^
-    --comp-format %COMPFORMAT% %EXTRA%
+    --comp-format %COMPFORMAT% --burnin-margin %MARGIN% %EXTRA%
 
 echo Starting control UI...
 where pythonw >nul 2>&1 && ( start "" pythonw control_ui.py ) || ( start "" python control_ui.py )

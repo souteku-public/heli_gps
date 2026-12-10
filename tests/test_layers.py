@@ -1,6 +1,7 @@
 """住所・時刻・局名の3レイヤ描画と、レイヤ別OSC制御のテスト."""
 
 import os
+import pathlib
 import sys
 import time
 
@@ -546,23 +547,20 @@ def test_burnin_pins_an_alpha_yuv_compositor_format():
     assert fmt not in ("UYVY", "Y42B", "I422", "NV16")
 
 
-def test_comp_format_auto_prefers_a422_but_falls_back():
-    """auto は A422 を使い、無い環境では AYUV に落ちること."""
+def test_comp_format_auto_is_ayuv():
+    """auto は AYUV(色が完全に保たれ、かつ最も軽い形式)を使うこと.
+
+    実測: AYUV + chroma-mode=none は入力と 100% 一致し、CPU 時間も最小。
+    A422 は compositor 内部で色差が作り直され、細かい色差模様がなまるうえ
+    約4割重い。gst を起動して調べる必要も無い。
+    """
     from gst_heli.gst_subprocess import GstSubprocessBridge
-
-    def resolved(has_a422):
-        b = GstSubprocessBridge(lambda: None, lambda a, n: None,
-                                out_mode="burnin", gst_bin="gst-launch-1.0",
-                                on_log=lambda s: None)
-        b._has_format = lambda f, ok=has_a422: ok and f == "A422"
-        first = b._resolve_comp_format()
-        # 判定は1回だけ(毎回 gst を起動しない)
-        b._has_format = lambda f: pytest.fail("判定を繰り返している")
-        assert b._resolve_comp_format() == first
-        return first
-
-    assert resolved(True) == "A422"
-    assert resolved(False) == "AYUV"         # 古い GStreamer を想定
+    b = GstSubprocessBridge(lambda: None, lambda a, n: None,
+                            out_mode="burnin", gst_bin="gst-launch-1.0",
+                            on_log=lambda s: None)
+    assert b._resolve_comp_format() == "AYUV"
+    assert "video/x-raw,format=AYUV" in _burnin_cmd()
+    assert "video/x-raw,format=A422" in _burnin_cmd(comp_format="A422")
 
 
 def test_comp_format_can_be_overridden():
@@ -802,3 +800,327 @@ def test_map_osc_messages_are_ignored():
     for name in ("Mapon", "Mapx", "Mapy", "Mapw", "Maph", "Mapspan", "Maptrail"):
         c._apply(name, 1)
     assert (ls.addr.margin_x, ls.addr.font_size, cfg.addr_level) == before
+
+
+# ---------------- バーンインのカクつき対策(スレッド分割・時間の余裕) ----------------
+
+def _video_part(cmd):
+    return cmd[:cmd.index("decklinkaudiosrc")]
+
+
+def test_burnin_splits_the_work_across_threads():
+    """入力変換・合成・出力変換が queue で区切られ、別スレッドで動くこと.
+
+    queue が無いと「合成＋出力の色変換」が1本のスレッドに直列で載り、
+    1フレームの持ち時間(33ms)の大半を使い切る。PC が少し忙しいだけで
+    DeckLink の予約時刻に間に合わず、同じ絵が繰り返される(カクつき)。
+    """
+    cmd = _video_part(_burnin_cmd())
+    src = cmd[cmd.index("decklinkvideosrc"):cmd.index("comp.sink_0")]
+    telop = cmd[cmd.index("tcpclientsrc"):cmd.index("comp.sink_1")]
+    out = cmd[cmd.index("compositor"):]
+    assert src.count("queue ") == 2, "取り込み→変換→合成 が区切られていない"
+    assert telop.count("queue ") == 1
+    assert out.count("queue ") == 2, "合成→変換→出力 が区切られていない"
+    # 溜め込んで遅延を増やさない・捨てない
+    assert "max-size-buffers=3" in cmd and "leaky" not in cmd
+
+
+def test_burnin_converts_the_input_before_the_compositor():
+    """入力の色変換は compositor の手前(別スレッド)で済ませること.
+
+    合成用の形式を指定しないと videoconvert は素通しし、変換が compositor の
+    内部(=合成と同じスレッド)で行われてしまう。
+    """
+    cmd = _burnin_cmd()
+    src = cmd[cmd.index("decklinkvideosrc"):cmd.index("comp.sink_0")]
+    assert "videoconvert chroma-mode=none ! video/x-raw,format=AYUV !" in src
+
+
+@pytest.mark.parametrize("margin,lat,deadline", [
+    ("low", None, None), ("normal", 33, 40), ("high", 67, 60)])
+def test_burnin_margin_sets_latency_and_deadline(margin, lat, deadline):
+    """時間の余裕(--burnin-margin)がパイプラインに反映されること."""
+    cmd = _video_part(_burnin_cmd(margin=margin))
+    if lat is None:
+        assert "latency=" not in cmd and "processing-deadline" not in cmd
+    else:
+        assert f"compositor name=comp background=black latency={lat}000000 " in cmd
+        assert cmd.rstrip().endswith(f"processing-deadline={deadline}000000")
+
+
+def test_burnin_margin_default_is_normal_and_rejects_unknown():
+    import inspect
+    from gst_heli.gst_subprocess import GstSubprocessBridge
+    sig = inspect.signature(GstSubprocessBridge.__init__)
+    assert sig.parameters["margin"].default == "normal"
+    with pytest.raises(ValueError):
+        GstSubprocessBridge(lambda: None, lambda a, n: None, margin="max",
+                            gst_bin="gst-launch-1.0")
+
+
+def test_fillkey_pipeline_has_no_margin_settings():
+    """Fill&Key 側は合成をしないので、余裕の設定は入らないこと."""
+    from gst_heli.gst_subprocess import GstSubprocessBridge
+    b = GstSubprocessBridge(lambda: None, lambda a, n: None, out_mode="fillkey",
+                            gst_bin="gst-launch-1.0", margin="high")
+    cmd = " ".join(b._build_cmd())
+    assert "processing-deadline" not in cmd and "latency=" not in cmd
+    assert "format=bgra" in cmd
+
+
+# ---------------- テロップを合成用の形式で送る ----------------
+
+@pytest.mark.parametrize("kw,wire,needs_convert", [
+    ({}, "ayuv", False),
+    ({"comp_format": "A422"}, "a422", False),
+    ({"comp_format": ""}, "bgra", True),          # GStreamer 任せのときは従来どおり
+])
+def test_burnin_telop_wire_format(kw, wire, needs_convert):
+    """バーンインでは gst 側でテロップを毎フレーム色変換させないこと."""
+    cmd = _burnin_cmd(**kw)
+    telop = cmd[cmd.index("tcpclientsrc"):cmd.index("comp.sink_1")]
+    assert f"format={wire} " in telop
+    assert ("videoconvert" in telop) is needs_convert
+
+
+def test_only_burnin_uses_a_yuv_wire_format():
+    from gst_heli.gst_subprocess import GstSubprocessBridge
+    mk = lambda **kw: GstSubprocessBridge(lambda: None, lambda a, n: None,
+                                          gst_bin="gst-launch-1.0", **kw)
+    assert mk(out_mode="burnin")._telop_wire_format() == "ayuv"
+    assert mk(out_mode="fillkey")._telop_wire_format() == "bgra"   # Key=アルファが要る
+    assert mk(out_mode="burnin", preview=True, deinterlace=True)._telop_wire_format() == "bgra"
+    assert mk(out_mode="burnin", audio_only=True)._telop_wire_format() == "bgra"
+
+
+def _sample_telop(w=64, h=32):
+    f = np.zeros((h, w, 4), np.uint8)
+    f[4:8, 10:20] = (255, 255, 255, 255)        # 白
+    f[20:24, 30:50] = (255, 0, 0, 128)          # 半透明の赤
+    return f
+
+
+def test_rgba_to_ayuv_values():
+    """BT.709・限定レンジ・ストレートアルファで変換されること."""
+    from gst_heli.gst_subprocess import rgba_to_ayuv
+    f = _sample_telop()
+    a = np.frombuffer(rgba_to_ayuv(f), np.uint8).reshape(32, 64, 4)
+    assert tuple(a[5, 15]) == (255, 235, 128, 128), "白は Y=235・無彩色"
+    assert tuple(a[21, 40]) == (128, 63, 102, 240), "赤(アルファは乗算しない)"
+    assert tuple(a[0, 0]) == (0, 16, 128, 128), "何も無い所は透明な黒"
+    assert (a[:, :, 0] == f[:, :, 3]).all(), "アルファはそのまま"
+
+
+def test_rgba_to_a422_layout_and_values():
+    from gst_heli.gst_subprocess import rgba_to_a422, a422_frame_size
+    f = _sample_telop()
+    raw = np.frombuffer(rgba_to_a422(f), np.uint8)
+    assert raw.size == a422_frame_size(64, 32) == 64 * 32 * 3
+    y = raw[:2048].reshape(32, 64)
+    u = raw[2048:3072].reshape(32, 32)
+    v = raw[3072:4096].reshape(32, 32)
+    al = raw[4096:].reshape(32, 64)
+    assert (y[5, 15], u[5, 7], v[5, 7]) == (235, 128, 128)
+    assert (y[21, 40], u[21, 20], v[21, 20]) == (63, 102, 240)
+    assert (y[0, 0], u[0, 0], v[0, 0], al[0, 0]) == (16, 128, 128, 0)
+    assert (al == f[:, :, 3]).all()
+
+
+def test_yuv_conversion_of_an_empty_frame_is_transparent_black():
+    from gst_heli.gst_subprocess import rgba_to_ayuv, rgba_to_a422
+    z = np.zeros((32, 64, 4), np.uint8)
+    a = np.frombuffer(rgba_to_ayuv(z), np.uint8).reshape(32, 64, 4)
+    assert (a == (0, 16, 128, 128)).all()
+    raw = np.frombuffer(rgba_to_a422(z), np.uint8)
+    assert (raw[:2048] == 16).all() and (raw[2048:4096] == 128).all() and (raw[4096:] == 0).all()
+
+
+def test_yuv_conversion_does_not_depend_on_where_the_picture_is():
+    """絵のある範囲だけ計算する最適化が、結果を変えないこと(端・奇数位置も)."""
+    from gst_heli.gst_subprocess import rgba_to_ayuv, rgba_to_a422
+    rng = np.random.default_rng(1)
+    full = rng.integers(0, 256, (32, 64, 4), dtype=np.uint8)
+    full[:, :, 3] |= 1                                  # 全画素に絵がある
+    ref_ayuv = np.frombuffer(rgba_to_ayuv(full), np.uint8).reshape(32, 64, 4)
+    ref_y = np.frombuffer(rgba_to_a422(full), np.uint8)[:2048].reshape(32, 64)
+    for r0, r1, c0, c1 in [(0, 3, 0, 5), (29, 32, 59, 64), (10, 11, 33, 34), (5, 20, 7, 41)]:
+        part = np.zeros_like(full)
+        part[r0:r1, c0:c1] = full[r0:r1, c0:c1]
+        a = np.frombuffer(rgba_to_ayuv(part), np.uint8).reshape(32, 64, 4)
+        assert (a[r0:r1, c0:c1] == ref_ayuv[r0:r1, c0:c1]).all()
+        y = np.frombuffer(rgba_to_a422(part), np.uint8)[:2048].reshape(32, 64)
+        assert (y[r0:r1, c0:c1] == ref_y[r0:r1, c0:c1]).all()
+
+
+def test_to_yuv_reuses_the_result_for_the_same_frame(monkeypatch):
+    """同じフレームなら変換をやり直さないこと(_to_bgra と同じ考え方)."""
+    from gst_heli import gst_subprocess as g
+    b = g.GstSubprocessBridge(lambda: None, lambda a, n: None, width=64, height=32,
+                              out_mode="burnin", gst_bin="gst-launch-1.0")
+    b._wire = b._telop_wire_format()
+    f = _sample_telop()
+    first = b._to_yuv(f)
+    assert len(first) == 64 * 32 * 4
+    monkeypatch.setattr(g, "rgba_to_ayuv", lambda *a, **k: pytest.fail("再変換している"))
+    assert b._to_yuv(f) is first
+
+
+def test_yuv_conversion_agrees_with_gstreamer(tmp_path):
+    """自前の変換が GStreamer の videoconvert と同じ色になること(±2 以内)."""
+    import shutil
+    import subprocess
+    if not shutil.which("gst-launch-1.0"):
+        pytest.skip("GStreamer が無い環境")
+    from gst_heli.gst_subprocess import rgba_to_ayuv, rgba_to_a422
+    w, h = 320, 64
+    rng = np.random.default_rng(5)
+    f = np.zeros((h, w, 4), np.uint8)
+    for i in range(8):                                   # 8色の帯(各 40 画素幅)
+        f[:, i * 40:(i + 1) * 40, :3] = rng.integers(0, 256, 3)
+    f[:, :, 3] = 255
+    (tmp_path / "in.bgra").write_bytes(np.ascontiguousarray(f[:, :, [2, 1, 0, 3]]).tobytes())
+    for fmt, mine in (("AYUV", rgba_to_ayuv(f)), ("A422", rgba_to_a422(f))):
+        out = tmp_path / f"out.{fmt}"
+        subprocess.run(["gst-launch-1.0", "-q", "filesrc", f"location={tmp_path / 'in.bgra'}", "!",
+                        "rawvideoparse", "format=bgra", f"width={w}", f"height={h}", "!",
+                        "videoconvert", "!",
+                        f"video/x-raw,format={fmt},colorimetry=bt709,chroma-site=mpeg2", "!",
+                        "filesink", f"location={out}"], check=True, timeout=60)
+        ref = np.frombuffer(out.read_bytes(), np.uint8).astype(int)
+        got = np.frombuffer(mine, np.uint8).astype(int)
+        assert ref.size == got.size
+        if fmt == "AYUV":
+            d = np.abs(ref - got).reshape(h, w, 4)[:, 4:-4]
+            # 帯の境目(色差の扱いが実装で違う)を除く
+            keep = np.ones(w - 8, bool)
+            for i in range(1, 8):
+                keep[i * 40 - 4 - 2:i * 40 - 4 + 2] = False
+            assert d[:, keep].max() <= 2
+        else:
+            assert np.abs(ref - got)[:w * h].max() <= 2          # 輝度
+
+
+def test_burnin_passthrough_is_bit_exact(tmp_path):
+    """生成したパイプラインを実際に流し、テロップの無い部分が入力と完全一致すること.
+
+    スーパーホワイト/スーパーブラック、グラデーション、1画素単位の色ノイズを
+    含む絵で確かめる(色ノイズは A422 だと一致しない。AYUV＋chroma-mode=none
+    を既定にしている理由)。
+    """
+    import re
+    import shutil
+    import subprocess
+    if not shutil.which("gst-launch-1.0"):
+        pytest.skip("GStreamer が無い環境")
+    from gst_heli.gst_subprocess import GstSubprocessBridge, rgba_to_ayuv
+    W, H, N = 1920, 1080, 3
+    rng = np.random.default_rng(3)
+    f = np.empty((H, W, 2), np.uint8)
+    f[:, :, 1] = np.linspace(1, 254, W).astype(np.uint8)[None, :]
+    f[:, 0::2, 0] = np.linspace(1, 254, H).astype(np.uint8)[:, None]
+    f[:, 1::2, 0] = np.linspace(254, 1, H).astype(np.uint8)[:, None]
+    f[300:500] = rng.integers(1, 255, (200, W, 2), dtype=np.uint8)
+    f[0:100, :, 1] = 253
+    f[100:200, :, 1] = 4
+    (tmp_path / "in.uyvy").write_bytes(f.tobytes() * N)
+    rgba = np.zeros((H, W, 4), np.uint8)
+    rgba[900:1000, 200:1700] = (20, 20, 20, 160)
+    rgba[920:980, 240:1200] = (255, 255, 255, 255)
+    (tmp_path / "telop.raw").write_bytes(rgba_to_ayuv(rgba) * N)
+
+    b = GstSubprocessBridge(lambda: None, lambda a, n: None, out_mode="burnin",
+                            vmode="1080i5994", gst_bin="gst-launch-1.0",
+                            on_log=lambda s: None)
+    assert b._telop_wire_format() == "ayuv"
+    line = " ".join(b._build_cmd())
+    line = re.sub(r"decklinkvideosrc [^!]*!",
+                  f"filesrc location={tmp_path / 'in.uyvy'} ! rawvideoparse format=uyvy "
+                  f"width={W} height={H} framerate=30000/1001 interlaced=true "
+                  "colorimetry=bt709 !", line)
+    line = re.sub(r"tcpclientsrc [^!]*!", f"filesrc location={tmp_path / 'telop.raw'} !", line)
+    # decklinkvideosink(8bit-yuv)と同じ caps を要求して書き出す
+    line = re.sub(r"decklinkvideosink.*?keyer-mode=off( processing-deadline=\d+)?",
+                  '"video/x-raw,format=UYVY,colorimetry=bt709,chroma-site=mpeg2" ! '
+                  f"filesink location={tmp_path / 'out.uyvy'}", line)
+    line = line[:line.index("decklinkaudiosrc")]
+    r = subprocess.run(line, shell=True, capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-800:]
+    out = np.fromfile(tmp_path / "out.uyvy", np.uint8)
+    n = out.size // (W * H * 2)
+    assert n >= 2
+    out = out[:n * W * H * 2].reshape(n, H, W, 2)
+    clear = np.ones((H, W), bool)
+    clear[896:1004, 196:1704] = False               # テロップの周辺を除く
+    assert (out[:, clear] == f[clear]).all(), "素通し部分が入力と一致しない"
+    assert out[1, 950, 600, 1] == 235, "白文字が 100% 白(235)になっていない"
+    assert out[1, 910, 1500, 1] < f[910, 1500, 1], "半透明の帯が乗っていない"
+
+
+# ---------------- 出力の時間切れを数えて知らせる ----------------
+
+_DBG = ("0:00:12.345678901  4321 0x55d5c0 {lvl:<5} decklinkvideosink "
+        "gstdecklinkvideosink.cpp:210:ScheduledFrameCompleted:<decklinkvideosink0> {msg}")
+
+
+def _bridge_with_log():
+    from gst_heli.gst_subprocess import GstSubprocessBridge
+    logs = []
+    b = GstSubprocessBridge(lambda: None, lambda a, n: None, out_mode="burnin",
+                            gst_bin="gst-launch-1.0", on_log=logs.append)
+    return b, logs
+
+
+def test_late_and_dropped_frames_are_counted_not_echoed():
+    """DeckLink の「遅れ/欠落」はデバッグログにしか出ない。数えるだけで画面には出さない."""
+    b, logs = _bridge_with_log()
+    assert b._count_debug_line(_DBG.format(lvl="INFO", msg="Late Frame 0x7f00"))
+    assert b._count_debug_line(_DBG.format(lvl="INFO", msg="Late Frame 0x7f01"))
+    assert b._count_debug_line(_DBG.format(lvl="INFO", msg="Dropped Frame 0x7f02"))
+    assert b._count_debug_line(_DBG.format(lvl="DEBUG", msg="Completed frame 0x7f03"))
+    assert (b._late, b._dropped) == (2, 1)
+    assert logs == []
+
+
+def test_ordinary_gst_output_and_warnings_are_still_shown():
+    b, _ = _bridge_with_log()
+    assert not b._count_debug_line("Setting pipeline to PLAYING ...")
+    assert not b._count_debug_line("ERROR: from element /GstPipeline:pipeline0/...: boom")
+    assert not b._count_debug_line(_DBG.format(lvl="WARN", msg="Failed to schedule frame: 0x80004005"))
+
+
+def test_drop_report_is_periodic_and_silent_when_clean():
+    b, logs = _bridge_with_log()
+    b._report_drops(100.0)
+    assert logs == [], "問題が無いときは何も出さない"
+    b._late, b._dropped = 3, 1
+    b._report_drops(105.0)
+    assert logs == [], "10秒に1回だけ"
+    b._report_drops(111.0)
+    assert len(logs) == 1 and "遅れ 3" in logs[0] and "欠落 1" in logs[0] and "MARGIN" in logs[0]
+    b._late = 2
+    b._report_drops(112.0, force=True)               # 終了時は残りを必ず出す
+    assert "累計 遅れ 5" in logs[-1]
+
+
+def test_gst_env_enables_the_sink_log_only_when_outputting(monkeypatch):
+    from gst_heli.gst_subprocess import GstSubprocessBridge
+    monkeypatch.delenv("GST_DEBUG", raising=False)
+    mk = lambda **kw: GstSubprocessBridge(lambda: None, lambda a, n: None,
+                                          gst_bin="gst-launch-1.0", **kw)
+    assert mk(out_mode="burnin")._gst_env()["GST_DEBUG"] == "decklinkvideosink:5"
+    assert mk(out_mode="fillkey")._gst_env()["GST_DEBUG"] == "decklinkvideosink:5"
+    assert "GST_DEBUG" not in mk(audio_only=True)._gst_env()
+    assert "GST_DEBUG" not in mk(preview=True, deinterlace=True)._gst_env()
+    assert "GST_DEBUG" not in mk(drop_monitor=False)._gst_env()
+    monkeypatch.setenv("GST_DEBUG", "3")             # 利用者の指定を上書きしない
+    assert mk(out_mode="burnin")._gst_env()["GST_DEBUG"] == "3"
+
+
+def test_app_exposes_the_burnin_margin_option():
+    from gst_heli.app import build_parser
+    assert build_parser().parse_args([]).margin == "normal"
+    assert build_parser().parse_args(["--burnin-margin", "high"]).margin == "high"
+    for bat in ("start_heli_burnin.bat", "start_cosmic_burnin.bat"):
+        text = (pathlib.Path(__file__).resolve().parent.parent / bat).read_text(encoding="utf-8")
+        assert "--burnin-margin %MARGIN%" in text and 'set "MARGIN=normal"' in text

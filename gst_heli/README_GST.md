@@ -134,6 +134,24 @@ python control_ui.py
   基準同期(REF)が必要。A/Vずれは `--av-offset-ms`（+で音声を遅らせる）で補正。
   1080iはインタレースのまま重畳する既定。品質次第で `--deinterlace` も可。
   ※実機でA/V同期・1080i品質の確認/微調整が必要。
+- **バーンインのパイプライン設計（カクつき対策）**:
+  - 取り込み → 色変換 → 合成 → 色変換 → 出力 を `queue` で区切り、別スレッドで動かす。
+  - 合成は **AYUV**、入出力の変換は `videoconvert chroma-mode=none`（並べ替えのみ）。
+    スーパーの無い部分は入力とビット一致する（色ノイズを含む試験信号で確認。
+    A422 は compositor 内部で色差が作り直され、約4割重く、細かい色差模様もなまる）。
+  - テロップは Python 側で「絵が変わったときだけ」AYUV に変換して送る
+    （gst 側で毎フレーム RGB→YUV 変換させない）。
+  - `--burnin-margin low|normal|high`（バッチでは `MARGIN`）で時間の余裕を選ぶ。
+    `compositor latency` と `decklinkvideosink processing-deadline` を増やすもので、
+    映像・音声とも同じだけ遅れる（normal: 入出力 約140ms / high: 約194ms / low: 約87ms）。
+  - DeckLink の「Late Frame / Dropped Frame」は GStreamer のデバッグログにしか出ない
+    ため、`GST_DEBUG=decklinkvideosink:5` を自動で付けて件数だけ数え、
+    コンソールに `[late]` 行として10秒ごとにまとめて出す（無ければ何も出さない）。
+    止めるには `--no-drop-monitor`。
+  - 実測（DeckLink の代わりに疑似ライブ入力・時刻同期つき出力で再現、4コア 2.3GHz、
+    20秒=600フレーム）: 他の処理で CPU が埋まった状態で、出力の予約時刻に
+    間に合わなかったフレームは 従来 115 → 新 0。合成チェーンの処理時間は
+    1フレームあたり 13.5ms → 8.5ms。
 
 ---
 

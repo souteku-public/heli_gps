@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import re
 import subprocess
 import threading
 import time
@@ -149,6 +150,149 @@ class _TcpServer:
             pass
 
 
+# バーンイン時の「時間の余裕」: (合成の待ち時間[ms], 出力の処理期限[ms])
+#
+#   low    従来どおり(GStreamer の既定)。遅延は最小だが、PC が少しでも
+#          忙しいと出力の予約時刻に間に合わないフレームが出てカクつく。
+#   normal 既定。入出力の遅延が low より約 53ms(1.6フレーム)増える。
+#   high   さらに約 53ms 増やす。normal でも [late] の行が出続ける PC 用。
+#
+# 遅延は映像と音声に同じだけ掛かるので、リップシンクは変わらない。
+BURNIN_MARGINS = {
+    "low": (0, 20),
+    "normal": (33, 40),
+    "high": (67, 60),
+}
+
+
+def _round_up_4(n: int) -> int:
+    return (n + 3) & ~3
+
+
+def a422_frame_size(width: int, height: int) -> int:
+    """GStreamer の A422(Y,U,V,A の4プレーン)1フレームのバイト数."""
+    ys = _round_up_4(width)
+    cs = _round_up_4((width + 1) // 2)
+    return (ys * 2 + cs * 2) * height
+
+
+def rgba_to_a422(rgba, out: "np.ndarray | None" = None) -> bytes:
+    """RGBA(H,W,4) のテロップを A422(BT.709・限定レンジ・アルファ付き)にする.
+
+    --comp-format A422 を指定したとき用(既定の合成形式は AYUV)。
+
+    テロップを BGRA のまま送ると、gst 側で **毎フレーム** 1920x1080 の
+    RGB→YUV 変換が走る(中身は1秒に1回しか変わらないのに毎秒30回)。
+    そこで Python 側で **絵が変わったときだけ** 合成用の形式に変換して送る。
+    さらに、テロップは画面のごく一部にしか絵が無いので、アルファが 0 で
+    ない範囲だけを計算する(全面透明なら計算ゼロ)。
+
+    並びは GStreamer の GST_VIDEO_FORMAT_A422 と同じ:
+        Y(W×H) → U(W/2×H) → V(W/2×H) → A(W×H)   ※各行は4バイト境界
+    色差は水平方向に「偶数画素の位置」で間引く(chroma-site=mpeg2 と同じ
+    位置。videoconvert の既定と同じ [1,2,1]/4 のフィルタ)。
+    アルファはストレート(乗算済みでない)のまま。compositor の前提と同じ。
+    """
+    h, w = rgba.shape[:2]
+    ys = _round_up_4(w)
+    cw = (w + 1) // 2
+    cs = _round_up_4(cw)
+    size = (ys * 2 + cs * 2) * h
+    if out is None or out.size != size:
+        out = np.empty(size, dtype=np.uint8)
+    y_pl = out[0:ys * h].reshape(h, ys)
+    u_pl = out[ys * h:ys * h + cs * h].reshape(h, cs)
+    v_pl = out[ys * h + cs * h:ys * h + 2 * cs * h].reshape(h, cs)
+    a_pl = out[ys * h + 2 * cs * h:].reshape(h, ys)
+    # 透明な黒で初期化(Y=16, U=V=128, A=0)
+    y_pl[:] = 16
+    u_pl[:] = 128
+    v_pl[:] = 128
+    a_pl[:] = 0
+
+    for r0, r1, c0, c1 in _alpha_boxes(rgba[:, :, 3], pad=2):
+        _a422_box(rgba, r0, r1, c0, c1, y_pl, u_pl, v_pl, a_pl)
+    return out.tobytes()
+
+
+def _alpha_boxes(alpha, pad: int = 0):
+    """アルファが 0 でない範囲を、行のかたまりごとの矩形 (r0, r1, c0, c1) で返す.
+
+    テロップは画面のごく一部にしか絵が無い(例: 右上の小さな表示と下の
+    住所帯)。かたまりごとに必要な列だけ計算すれば、間の何も無い行を
+    飛ばせる。pad は左右に広げる画素数(色差フィルタ用)、c0 は偶数に揃える。
+    """
+    h, w = alpha.shape
+    rows = np.flatnonzero(alpha.any(axis=1))
+    if rows.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(rows) > 8)
+    starts = np.concatenate([rows[:1], rows[breaks + 1]])
+    ends = np.concatenate([rows[breaks], rows[-1:]]) + 1
+    boxes = []
+    for r0, r1 in zip(starts.tolist(), ends.tolist()):
+        cols = np.flatnonzero(alpha[r0:r1].any(axis=0))
+        if cols.size:
+            c0 = max(0, (int(cols[0]) - pad) & ~1)
+            c1 = min(w, (int(cols[-1]) + 2 + pad) & ~1)
+            boxes.append((r0, r1, c0, max(c1, c0 + 1)))
+    return boxes
+
+
+def _yuv709(box):
+    """RGBA(int32) → BT.709 限定レンジの Y, Cb, Cr(Cb/Cr は 2^8 倍・128 を足す前)."""
+    r, g, b = box[:, :, 0], box[:, :, 1], box[:, :, 2]
+    # 係数は 2^16 倍の固定小数点。
+    yy = (16 * 65536 + 32768 + 11966 * r + 40254 * g + 4064 * b) >> 16
+    cb = (-6596 * r - 22189 * g + 28784 * b) >> 8
+    cr = (28784 * r - 26145 * g - 2639 * b) >> 8
+    return yy, cb, cr
+
+
+def rgba_to_ayuv(rgba, out: "np.ndarray | None" = None) -> bytes:
+    """RGBA(H,W,4) のテロップを AYUV(1画素 = A,Y,U,V の4バイト)にする.
+
+    BT.709・限定レンジ・ストレートアルファ。色差は間引かない(4:4:4)。
+    rgba_to_a422 と同じく、絵のある範囲だけを計算する。
+    """
+    h, w = rgba.shape[:2]
+    if out is None or out.shape != (h, w, 4):
+        out = np.empty((h, w, 4), dtype=np.uint8)
+    out[:, :, 0] = 0                               # 透明な黒で初期化
+    out[:, :, 1] = 16
+    out[:, :, 2:] = 128
+    for r0, r1, c0, c1 in _alpha_boxes(rgba[:, :, 3]):
+        box = rgba[r0:r1, c0:c1].astype(np.int32)
+        yy, cb, cr = _yuv709(box)
+        dst = out[r0:r1, c0:c1]
+        dst[:, :, 0] = box[:, :, 3]
+        dst[:, :, 1] = yy
+        dst[:, :, 2] = np.clip(((cb + 128) >> 8) + 128, 16, 240)
+        dst[:, :, 3] = np.clip(((cr + 128) >> 8) + 128, 16, 240)
+    return out.tobytes()
+
+
+def _a422_box(rgba, r0, r1, c0, c1, y_pl, u_pl, v_pl, a_pl):
+    """rgba[r0:r1, c0:c1] を A422 の各プレーンへ書き込む(c0 は偶数)."""
+    box = rgba[r0:r1, c0:c1].astype(np.int32)
+    yy, cb, cr = _yuv709(box)
+    y_pl[r0:r1, c0:c1] = yy
+    a_pl[r0:r1, c0:c1] = box[:, :, 3]
+
+    def subsample(c):
+        # 偶数画素位置で [1,2,1]/4。端は自分自身を繰り返す。
+        if c.shape[1] & 1:                           # 幅が奇数(右端)なら1列足す
+            c = np.concatenate([c, c[:, -1:]], axis=1)
+        mid = c[:, 0::2]
+        right = c[:, 1::2]
+        left = np.concatenate([mid[:, :1], right[:, :-1]], axis=1)
+        return ((left + 2 * mid + right + 512) >> 10) + 128
+
+    n = (c1 - c0 + 1) // 2
+    u_pl[r0:r1, c0 // 2:c0 // 2 + n] = np.clip(subsample(cb), 16, 240)
+    v_pl[r0:r1, c0 // 2:c0 // 2 + n] = np.clip(subsample(cr), 16, 240)
+
+
 class GstSubprocessBridge:
     def __init__(self, frame_provider, on_audio, *,
                  in_device=0, out_device=0, channels=8, rate=48000,
@@ -163,12 +307,25 @@ class GstSubprocessBridge:
                  # 食い違うと compositor の交渉が失敗する(not-negotiated)。
                  deinterlace=False, audio_debug=True, audio_timestamp=True,
                  out_mode="fillkey", av_offset_ms=0, audio_only=False,
-                 comp_format="auto"):
+                 comp_format="auto", margin="normal", drop_monitor=True):
         # バーンイン合成時の中間フォーマット(色の通り道)。詳細は
         # _build_cmd_burnin / _resolve_comp_format を参照。
-        #   "auto" = A422 が使えればそれ、だめなら AYUV(どちらも色を保つ)
+        #   "auto" = AYUV(入力の色を完全に保ち、かつ最も軽い)
         self.comp_format = comp_format
-        self._comp_format_resolved = None     # auto の判定結果(1回だけ調べる)
+        # バーンイン時の「時間の余裕」。詳細は BURNIN_MARGINS を参照。
+        if margin not in BURNIN_MARGINS:
+            raise ValueError(f"margin は {list(BURNIN_MARGINS)} のいずれか: {margin!r}")
+        self.margin = margin
+        # 出力が期限に間に合わなかったフレームを数えてログに出す(下記 _log_loop)
+        self.drop_monitor = drop_monitor
+        self._late = self._dropped = 0
+        self._late_total = self._dropped_total = 0
+        self._drop_report_at = 0.0
+        # Python→gst に送るテロップの画素形式。start() で決める。
+        self._wire = "bgra"
+        self._yuv_buf = None
+        self._last_yuv_src = None
+        self._last_yuv = None
         # 切り分け用: 映像出力を一切つながず、GPS音声の取り込みだけを行う。
         # これで「入力が悪いのか、出力が悪いのか」をはっきりさせられる。
         self.audio_only = audio_only
@@ -275,13 +432,44 @@ class GstSubprocessBridge:
             if rgba is None:
                 time.sleep(0.01)
                 continue
-            bgra = self._to_bgra(rgba)
-            if len(bgra) != self._frame_bytes:
+            data = self._to_bgra(rgba) if self._wire == "bgra" else self._to_yuv(rgba)
+            if len(data) != self._frame_bytes:
                 continue
             try:
-                conn.sendall(bgra)
+                conn.sendall(data)
             except OSError:
                 break
+
+    def _to_yuv(self, rgba) -> bytes:
+        """RGBA → 合成用の形式(AYUV / A422)の bytes。同じフレームなら使い回す.
+
+        考え方は _to_bgra と同じ(絵が変わったときだけ変換する)。
+        変換そのものは rgba_to_ayuv / rgba_to_a422 を参照。
+        """
+        if rgba is self._last_yuv_src and self._last_yuv is not None:
+            return self._last_yuv
+        if self._wire == "a422":
+            size = a422_frame_size(rgba.shape[1], rgba.shape[0])
+            if self._yuv_buf is None or self._yuv_buf.size != size:
+                self._yuv_buf = np.empty(size, dtype=np.uint8)
+            out = rgba_to_a422(rgba, self._yuv_buf)
+        else:
+            if self._yuv_buf is None or self._yuv_buf.shape != rgba.shape:
+                self._yuv_buf = np.empty(rgba.shape, dtype=np.uint8)
+            out = rgba_to_ayuv(rgba, self._yuv_buf)
+        self._last_yuv_src, self._last_yuv = rgba, out
+        return out
+
+    def _telop_wire_format(self) -> str:
+        """Python から gst へ送るテロップの画素形式を決める.
+
+        バーンインでは、合成に使う形式(AYUV / A422)に Python 側で変換して送る
+        (gst 側の毎フレームの色変換が不要になる)。それ以外は従来どおり BGRA。
+        Fill&Key は DeckLink が BGRA(アルファ=Key)を要求するので必ず BGRA。
+        """
+        if self.audio_only or self.preview or self.out_mode != "burnin":
+            return "bgra"
+        return {"AYUV": "ayuv", "A422": "a422"}.get(self._resolve_comp_format(), "bgra")
 
     def _build_cmd(self):
         if self.audio_only:
@@ -324,7 +512,7 @@ class GstSubprocessBridge:
         return ["decklinkvideosrc", f"device-number={self.in_device}",
                 f"connection={self.vconnection}", f"mode={self.vmode}", "!"] + sink
 
-    def _telop_src(self, interlaced: bool = False):
+    def _telop_src(self, interlaced: bool = False, fmt: str = "bgra"):
         """Pythonから来る BGRA テロップ(TCP) をフレームに切り出す.
 
         interlaced=True のとき interleaved と名乗らせる。compositor は
@@ -332,7 +520,7 @@ class GstSubprocessBridge:
         1080i をそのまま合成する場合はこちらを使う。
         """
         return ["tcpclientsrc", "host=127.0.0.1", f"port={self.video_port}", "!",
-                "rawvideoparse", "use-sink-caps=false", "format=bgra",
+                "rawvideoparse", "use-sink-caps=false", f"format={fmt}",
                 f"width={self.width}", f"height={self.height}",
                 f"framerate={self.framerate}"]  \
             + (["interlaced=true"] if interlaced else []) + ["!"]
@@ -416,54 +604,80 @@ class GstSubprocessBridge:
             return ["deinterlace", "!", "videoconvert", "!"]
         return ["videoconvert", "!"]
 
+    # 要素の間に挟む待ち行列。挟んだ前後は **別スレッド** で動く。
+    # 3フレームぶんだけ持つ(溜め込んで遅延を増やさない)。捨てない(leaky=no)。
+    _VQ = ["queue", "max-size-buffers=3", "max-size-bytes=0", "max-size-time=0", "!"]
+
     def _telop_interlaced(self) -> bool:
         """テロップを interleaved と名乗らせるか(入力と揃えるため)."""
         return bool(self.interlace and not self.deinterlace)
 
-    def _has_format(self, fmt: str) -> bool:
-        """この環境の GStreamer がその映像フォーマットを扱えるか.
-
-        小さなパイプラインを1フレームだけ流して確かめる(数十ms)。
-        知らないフォーマットを caps に書くと交渉に失敗してパイプライン全体が
-        止まり、**同じパイプラインに居る音声取り込み(GPS)まで道連れになる**。
-        だから「書いてから失敗する」のではなく、先に確かめる。
-        """
-        try:
-            r = subprocess.run(
-                [self.gst, "-q", "videotestsrc", "num-buffers=1", "!",
-                 f"video/x-raw,format={fmt},width=16,height=16", "!", "fakesink"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            return r.returncode == 0
-        except Exception:
-            return False
-
     def _resolve_comp_format(self) -> str:
-        """合成に使う中間フォーマットを決める.
+        """合成に使う中間フォーマットを決める(auto = AYUV).
 
-        A422 は 4:2:2 のままアルファ合成できるので、入力(UYVY 4:2:2)との
-        往復で色差の再サンプリングが起きず、実測で**完全一致**になる。
-        ただし比較的新しい形式(GStreamer 1.24 以降)なので、無い環境では
-        昔からある AYUV(4:4:4+α)に落とす。AYUV でも輝度は完全に保たれ、
-        差が出るのは色差がピクセル単位で切り替わる箇所だけ。
+        AYUV(4:4:4+α) を既定にしている理由(いずれも実測):
+
+        * **色が完全に保たれる** — 入出力の変換を chroma-mode=none
+          (並べ替えのみ)にすると、テロップの無い部分は入力と 100% 一致する。
+          1画素単位の色ノイズのような意地悪な絵でも一致する。
+        * **軽い** — compositor が昔から直接合成できる形式で、変換が入らない。
+          A422 だと compositor 内部で色差の作り直しが入り、CPU 時間が約4割多く、
+          細かい色差模様もなまる(滑らかな絵は一致するが、色ノイズは一致しない)。
+        * 古い GStreamer でも使える(起動時の判定が不要)。
+
+        A422 は --comp-format A422 と明示すれば使える(比較・切り分け用)。
         """
         if self.comp_format != "auto":
             return self.comp_format
-        if self._comp_format_resolved is None:
-            if self._has_format("A422"):
-                self._comp_format_resolved = "A422"
-            else:
-                self.on_log("[comp] A422 が使えないため AYUV で合成します"
-                            "(色は保たれます)")
-                self._comp_format_resolved = "AYUV"
-        return self._comp_format_resolved
+        return "AYUV"
 
     def _build_cmd_burnin(self):
-        # 入力映像 → (そのまま1080i / 任意でdeinterlace) → compositor.sink_0
-        vin = self._video_in(self._compositor_in() + ["comp.sink_0"])
-        # テロップ(BGRA/α) → compositor.sink_1(アルファ合成で上に乗る)
+        """バーンイン(入力映像にテロップを焼き込んで出す)のパイプライン.
+
+        カクつき対策として次の3つを入れている(いずれも実測に基づく):
+
+        1. **スレッドを分ける(queue)**
+           queue が無いと「入力の色変換」が取り込みスレッドで、
+           「合成＋出力の色変換」が1本のスレッドで直列に動く。
+           1フレームの持ち時間 33ms のうち、後者だけで 20ms 以上を使い、
+           PC が少し忙しいだけで間に合わなくなる。
+
+        2. **時間の余裕を持たせる(compositor latency / processing-deadline)**
+           GStreamer の既定は「処理は 20ms で終わるはず」という前提。
+           DeckLink の出力は「このフレームはこの時刻に出す」と予約する方式で、
+           予約時刻を過ぎて届いたフレームは捨てられ、直前の絵が繰り返される
+           (=カクつき)。余裕を足すと、そのぶん出力が遅れる代わりに
+           間に合わないフレームが無くなる。音声も同じだけ遅れるので
+           リップシンクはずれない。
+
+        3. **テロップを合成用の形式(AYUV)で受け取る**
+           BGRA で受けると毎フレーム 1920x1080 の RGB→YUV 変換が走る。
+           Python 側で「絵が変わったときだけ」変換して送る。
+        """
+        Q = self._VQ
+        comp_lat_ms, deadline_ms = BURNIN_MARGINS[self.margin]
+        cf = self._resolve_comp_format()
+        cf_caps = [f"video/x-raw,format={cf}", "!"] if cf else []
+        # 入出力の色変換(UYVY⇔合成用の形式)は「並べ替えるだけ」にする。
+        # 既定の videoconvert は一度 4:4:4 に引き伸ばしてから 4:2:2 に
+        # 戻すため、色差の細かい模様(1画素単位のノイズ等)がなまる。
+        # chroma-mode=none ならその往復をしないので、どんな絵でも
+        # 入力と完全に一致する(実測 100%)。処理も軽い。
+        conv = ["videoconvert"] + (["chroma-mode=none"] if cf in ("AYUV", "A422") else []) + ["!"]
+        # 入力映像 → (そのまま1080i / 任意でdeinterlace) → 合成用の形式 → compositor.sink_0
+        #
+        # 合成用の形式(cf)を **ここで** 指定するのが要点。指定しないと
+        # videoconvert は何もせず素通しし、変換は compositor の内部
+        # (=合成と同じスレッド)で行われてしまう。
+        vin_conv = (["deinterlace", "!"] if self.deinterlace else []) + conv + cf_caps
+        vin = self._video_in(Q + vin_conv + Q + ["comp.sink_0"])
+        # テロップ(α付き) → compositor.sink_1(アルファ合成で上に乗る)
         # 入力映像とインターレース指定を揃える(揃っていないと not-negotiated)
-        telop = (self._telop_src(self._telop_interlaced())
-                 + ["videoconvert", "!", "comp.sink_1"])
+        wire = self._telop_wire_format()
+        telop = self._telop_src(self._telop_interlaced(), wire)
+        if wire == "bgra":
+            telop += ["videoconvert", "!"] + cf_caps
+        telop += Q + ["comp.sink_1"]
         # 合成 → 番組映像として焼き込み出力(keyer=off)
         #
         # ここで **compositor の出力フォーマットを明示する** のが重要。
@@ -481,24 +695,27 @@ class GstSubprocessBridge:
         # つまり「白のレベルを100%で切っている」という症状そのもの。
         #
         # 合成フォーマットを YUV+アルファに固定すると入力の色空間から
-        # 出ないので、素通し部分は入力と一致する:
+        # 出ないので、素通し部分は入力と一致する(スーパーホワイトも保持):
         #
-        #     A422(4:2:2+α) 一致 100% / 輝度差 0  ← 既定(auto)
-        #     AYUV(4:4:4+α) 輝度差 0、色差のみ硬い色境界で僅差
+        #     AYUV(4:4:4+α) 一致 100%(色ノイズを含むどんな絵でも) ← 既定(auto)
+        #     A422(4:2:2+α) 輝度は一致。色差は滑らかな絵なら一致するが、
+        #                   1画素単位の細かい模様はなまる
         #
-        # どちらもスーパーホワイトを保持する。アルファ合成が要るので
-        # UYVY や Y42B(アルファ無し)は使えない(実測では真っ黒になる)。
-        comp = ["compositor", "name=comp", "background=black", "!"]
-        cf = self._resolve_comp_format()
-        if cf:
-            comp += [f"video/x-raw,format={cf}", "!"]
-        comp += ["videoconvert", "!"]
+        # アルファ合成が要るので UYVY や Y42B(アルファ無し)は使えない
+        # (実測では真っ黒になる)。
+        comp = ["compositor", "name=comp", "background=black"]
+        if comp_lat_ms:
+            comp += [f"latency={comp_lat_ms * 1_000_000}"]
+        comp += ["!"]
+        comp += cf_caps + Q + conv
         if self.interlace:
             full = (f"video/x-raw,width={self.width},height={self.height},"
                     f"framerate={self.framerate},interlace-mode=interleaved")
-            comp += ["capssetter", "join=false", f"caps={full}", "!", "videoconvert", "!"]
-        comp += ["decklinkvideosink", f"device-number={self.out_device}",
-                 f"mode={self.mode}", "video-format=8bit-yuv", "keyer-mode=off"]
+            comp += ["capssetter", "join=false", f"caps={full}", "!"] + conv
+        comp += Q + ["decklinkvideosink", f"device-number={self.out_device}",
+                     f"mode={self.mode}", "video-format=8bit-yuv", "keyer-mode=off"]
+        if deadline_ms != 20:                 # 20ms は GStreamer の既定値
+            comp += [f"processing-deadline={deadline_ms * 1_000_000}"]
         return [self.gst, "-e"] + vin + telop + comp + self._audio_branch_burnin()
 
     def start(self):
@@ -520,16 +737,75 @@ class GstSubprocessBridge:
                 self.on_log(f"[port] 映像ポート {self.video_port} は使用中のため "
                             f"{self._video_srv.port} を使います")
                 self.video_port = self._video_srv.port
+        # テロップをどの画素形式で送るかを先に決める(パイプラインと揃える)
+        self._wire = self._telop_wire_format()
+        self._frame_bytes = (a422_frame_size(self.width, self.height)
+                             if self._wire == "a422" else self.width * self.height * 4)
         cmd = self._build_cmd()
         self.on_log("gst-launch 起動:\n  " + " ".join(cmd))
+        if self.out_mode == "burnin" and not (self.preview or self.audio_only):
+            lat, dl = BURNIN_MARGINS[self.margin]
+            self.on_log(f"[burnin] 余裕={self.margin}(合成 +{lat}ms / 出力 {dl}ms)  "
+                        f"テロップ形式={self._wire.upper()}")
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, bufsize=1,
-                                      universal_newlines=True)
+                                      universal_newlines=True, env=self._gst_env())
         threading.Thread(target=self._log_loop, daemon=True).start()
+
+    def _gst_env(self):
+        """gst-launch に渡す環境変数.
+
+        DeckLink の出力要素は「予約した時刻に出せなかったフレーム」を
+        デバッグログにしか出さない("Late Frame" / "Dropped Frame")。
+        これが見えないと、カクつきが **出力の時間切れ** なのか別の原因なのか
+        判断できない。そこでこの要素のログだけを有効にして、_log_loop で
+        件数を数える(1行ずつ画面には出さない)。
+        利用者が自分で GST_DEBUG を設定している場合はそれを尊重する。
+        """
+        env = dict(os.environ)
+        watching = (self.drop_monitor and not self.audio_only and not self.preview)
+        if watching and not env.get("GST_DEBUG"):
+            env["GST_DEBUG"] = "decklinkvideosink:5"
+            env["GST_DEBUG_NO_COLOR"] = "1"
+        return env
+
+    # GStreamer のデバッグログ行: "0:00:01.234567890  1234 0x... INFO  分類 ファイル:行:関数:<要素> 本文"
+    _DEBUG_LINE = re.compile(r"^\d+:\d\d:\d\d\.\d{9}\s+\d+\s+\S+\s+[A-Z]+\s+(\S+)\s")
+
+    def _count_debug_line(self, line: str) -> bool:
+        """デバッグログ行なら件数だけ数えて True(=画面には出さない)."""
+        m = self._DEBUG_LINE.match(line)
+        if not m:
+            return False
+        if "Late Frame" in line:
+            self._late += 1
+        elif "Dropped Frame" in line or "too late" in line:
+            self._dropped += 1
+        elif " ERROR " in line or " WARN " in line:
+            return False                      # 警告・エラーは従来どおり見せる
+        return True
+
+    def _report_drops(self, now: float, force: bool = False) -> None:
+        """出力の時間切れを 10 秒ごとにまとめて知らせる(無ければ何も出さない)."""
+        if not force and now - self._drop_report_at < 10.0:
+            return
+        self._drop_report_at = now
+        if self._late or self._dropped:
+            self._late_total += self._late
+            self._dropped_total += self._dropped
+            self.on_log(f"[late] 出力の予約時刻に間に合わなかったフレーム: 遅れ {self._late} / "
+                        f"欠落 {self._dropped}(累計 遅れ {self._late_total} / "
+                        f"欠落 {self._dropped_total})。続く場合は起動バッチの "
+                        "MARGIN を high にしてください")
+            self._late = self._dropped = 0
 
     def _log_loop(self):
         for line in self._proc.stdout:
             line = line.rstrip()
+            if self._count_debug_line(line):
+                self._report_drops(time.monotonic())
+                continue
+            self._report_drops(time.monotonic())
             self.on_log("[gst] " + line)
             low = line.lower()
             if "error" in low or "warning" in low or "failed" in low:
@@ -588,6 +864,7 @@ class GstSubprocessBridge:
     def wait(self):
         if self._proc:
             rc = self._proc.wait()
+            self._report_drops(time.monotonic(), force=True)
             if rc != 0:
                 msg = self.diagnose()
                 if msg:

@@ -380,6 +380,8 @@ def run(args, **engine_kw):
             deinterlace=args.deinterlace,
             out_mode=args.output_mode, av_offset_ms=args.av_offset_ms,
             comp_format=getattr(args, "comp_format", "auto"),
+            margin=getattr(args, "margin", "normal"),
+            drop_monitor=not getattr(args, "no_drop_monitor", False),
             audio_only=getattr(args, "audio_only", False))
         try:
             bridge.start()
@@ -552,6 +554,12 @@ def build_parser():
                     help="burnin合成時の中間フォーマット。既定のautoは入力の色を"
                          "そのまま通す形式(A422、無ければAYUV)を自動で選ぶ。"
                          "空文字にすると指定なし=GStreamer任せ(色が変わります)")
+    ap.add_argument("--burnin-margin", dest="margin", default="normal", choices=["low", "normal", "high"],
+                    help="burnin時の時間の余裕。low=従来(遅延最小・カクつきやすい) / "
+                         "normal=既定(+約53ms) / high=さらに+約53ms。"
+                         "映像と音声が同じだけ遅れるのでリップシンクは変わらない")
+    ap.add_argument("--no-drop-monitor", action="store_true",
+                    help="出力が間に合わなかったフレームの集計表示([late]行)を止める")
     ap.add_argument("--in-device", type=int, default=0)
     ap.add_argument("--out-device", type=int, default=0)
     # backend / subprocess方式のオプション
