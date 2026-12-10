@@ -4,7 +4,7 @@ rem  Cosmic map data - LIVE CHECK from the SDI input (no SDI output)
 rem
 rem  Play the recorded footage into the UltraStudio / DeckLink SDI
 rem  input and start this file.  The window reports:
-rem    - UART framing (8N1 / 8E1 ...), tones and polarity
+rem    - transmission format (HDLC/AX.25 or async), tones
 rem    - whether the GPS altitude is height above sea level or
 rem      ellipsoidal height (needs a ground segment or NNN audio)
 rem  Press "Save result" in the window and send the text file.

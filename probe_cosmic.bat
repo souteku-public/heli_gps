@@ -3,7 +3,7 @@ rem ============================================================
 rem  Probe a recording of the Cosmic map data (audio ch4).
 rem  Drag and drop a recording (WAV, or a video file if ffmpeg is
 rem  installed) onto this file.  It reports:
-rem    - the UART framing (8N1 / 8E1 ...), tones and polarity
+rem    - the transmission format (HDLC/AX.25 or async), tones
 rem    - whether the GPS altitude is height above sea level or
 rem      ellipsoidal height (needs a ground segment or NNN ch3)
 rem  Edit CH / NNNCH below if your channels differ.

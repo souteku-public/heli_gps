@@ -164,6 +164,25 @@ def parse(buf: bytes) -> MapPacket:
     return pkt
 
 
+def parse_info(info: bytes) -> MapPacket:
+    """HDLC フレームの情報部から電文を取り出して解析する.
+
+    実機では情報部が ":MOD" + BCD 46バイトで、仕様書にある終端の CR LF は
+    付いていない(フレームの区切りは HDLC 側が担うため)。付いていても読める。
+    """
+    i = info.find(b":MOD")
+    kind_len = MOD_LEN
+    if i < 0:
+        i = info.find(b":ANC")
+        kind_len = ANC_LEN
+    if i < 0:
+        raise ValueError("情報部に :MOD / :ANC がありません")
+    body = info[i:i + kind_len - 2]
+    if len(body) != kind_len - 2:
+        raise ValueError(f"電文が短すぎます: {len(body)}バイト")
+    return parse(body + TERM)
+
+
 class MapParser:
     """バイト列を流し込むと電文を取り出すストリーム解析器.
 

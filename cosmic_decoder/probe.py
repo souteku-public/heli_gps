@@ -33,7 +33,8 @@ import numpy as np
 from nnn_decoder.demod import MSKDemodulator
 from nnn_decoder.uart import UartDecoder
 
-from .packet import MapPacket, MapParser
+from .hdlc import HdlcDecoder, parse_ax25
+from .packet import BcdError, MapPacket, MapParser, parse_info
 
 #: 試すトーンの組 (名称, マーク周波数, スペース周波数)
 TONE_SETS = [
@@ -63,10 +64,13 @@ class Trial:
     packets: list = field(default_factory=list)    # [(時刻[s], MapPacket)]
     errors: int = 0
     chars: int = 0                                 # UARTとして成立した文字数
+    note: str = ""                                 # 補足(AX.25の宛先など)
     raw: bytearray = field(default_factory=bytearray)   # 復号バイト列(先頭ぶん)
 
     @property
     def label(self) -> str:
+        if self.framing == "HDLC":
+            return f"HDLC(AX.25)・NRZI  {self.tones}"
         return (f"{self.framing}  {self.tones}"
                 f"{'  極性反転' if self.invert else ''}"
                 f"{'  MSBファースト' if self.msb_first else ''}")
@@ -133,7 +137,12 @@ class Prober:
                         t = Trial(tname, fm, fsp, invert, fname, nb, par, msb)
                         sets.append((t, UartDecoder(nb, par), MapParser()))
                         self.trials.append(t)
-                self._chains.append((dem, sets))
+                hd = None
+                if not invert:               # NRZI は極性に依らないので片方だけ
+                    ht = Trial(tname, fm, fsp, False, "HDLC", 8, "none", False)
+                    self.trials.append(ht)
+                    hd = (ht, HdlcDecoder())
+                self._chains.append((dem, sets, hd))
 
     @property
     def duration(self) -> float:
@@ -152,10 +161,25 @@ class Prober:
         if self._head_len < self.HEAD_SECONDS * self.fs:
             self._head.append(x.copy())
             self._head_len += len(x)
-        for ci, (dem, sets) in enumerate(self._chains):
+        for ci, (dem, sets, hd) in enumerate(self._chains):
             bits = dem.process(x)
             if not bits:
                 continue
+            if hd is not None:
+                ht, dec = hd
+                for frame in dec.process(bits):
+                    ax = parse_ax25(frame)
+                    try:
+                        pkt = parse_info(ax.info if ax is not None else frame)
+                    except (ValueError, BcdError):
+                        ht.errors += 1
+                        continue
+                    if ax is not None:
+                        ht.note = f"送信元 {ax.source} → 宛先 {ax.dest}"
+                    ht.packets.append((now, pkt))
+                if len(ht.packets) > self.MAX_PACKETS:
+                    del ht.packets[:len(ht.packets) - self.MAX_PACKETS]
+                ht.frames_bad = dec.frames_bad
             if ci == 0:
                 prev = self._last_bit
                 for b in bits:
@@ -332,13 +356,28 @@ def altitude_verdict(best: "Trial | None", dem=None, nnn=None) -> tuple[str, str
     return "不明", "地上区間(標高タイルあり)か、NNN音声が必要です"
 
 
+def _runner_up(trials: list) -> int:
+    """最有力とは**別の方式**で読めた件数の最大.
+
+    同じ方式でトーンの組だけ違うもの(1200/1800 と 1200/2200 など)は、
+    周波数が近いので両方で読めることがある。それは方式の取り違えではない
+    ので、次点には数えない。
+    """
+    if not trials:
+        return 0
+    b = trials[0]
+    key = (b.framing, b.invert, b.msb_first)
+    return max((len(t.packets) for t in trials[1:]
+                if (t.framing, t.invert, t.msb_first) != key), default=0)
+
+
 def framing_verdict(trials: list) -> tuple["Trial | None", bool]:
     """(最有力の構成, 確定と言えるか)。20件以上読めて次点が1割以下なら確定."""
     if not trials or not trials[0].packets:
         return None, False
     best = trials[0]
-    second = len(trials[1].packets) if len(trials) > 1 else 0
-    return best, len(best.packets) >= 20 and second <= len(best.packets) * 0.1
+    return best, (len(best.packets) >= 20
+                  and _runner_up(trials) <= len(best.packets) * 0.1)
 
 
 def _fmt_range(vals, unit="", nd=0) -> str:
@@ -363,7 +402,7 @@ def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
         out("強い周波数成分: " + " / ".join(f"{f:.0f}Hz" for f in tones)
             + "   (トーンの見当)")
     out("")
-    out("■ 調歩同期の判定(電文として正しく読めた件数の多い順)")
+    out("■ 伝送方式の判定(電文として正しく読めた件数の多い順)")
     for t in trials[:6]:
         out(f"   {len(t.packets):>5} 件  {t.label}")
     best = trials[0] if trials and trials[0].packets else None
@@ -377,13 +416,20 @@ def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
         describe_stream(trials, dur, bits_total=bits_total,
                         bits_flips=bits_flips, out=out)
         return None
-    second = len(trials[1].packets) if len(trials) > 1 else 0
+    second = _runner_up(trials)
     out("")
-    out(f"→ 判定: 【{best.framing}】 {best.tones}"
-        f"{' / 極性反転' if best.invert else ''}"
-        f"{' / MSBファースト' if best.msb_first else ''}")
-    out(f"   (データ長 {best.data_bits}bit, パリティ {best.parity}。"
-        f"次点は {second} 件)")
+    if best.framing == "HDLC":
+        out(f"→ 判定: 【HDLC(AX.25)・NRZI】 {best.tones}")
+        out("   調歩同期(スタート/ストップビット)ではなく、同期式のHDLCフレームです。")
+        out("   フラグ7Eh・ビットスタッフィング・FCS(CRC-16)つき。全件FCS検査済み。")
+        out(f"   {best.note}  / FCS不一致で捨てた数 {getattr(best, 'frames_bad', 0)}"
+            f"  (次点の構成は {second} 件)")
+    else:
+        out(f"→ 判定: 【{best.framing}】 {best.tones}"
+            f"{' / 極性反転' if best.invert else ''}"
+            f"{' / MSBファースト' if best.msb_first else ''}")
+        out(f"   (データ長 {best.data_bits}bit, パリティ {best.parity}。"
+            f"次点は {second} 件)")
     if second > len(best.packets) * 0.5:
         out("   ※ 次点との差が小さいため、長めの収録で再確認してください")
 

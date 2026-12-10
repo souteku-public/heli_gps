@@ -2,7 +2,7 @@
 
 収録した映像を再生してSDIで入れ、次の2点をその場で確かめるための簡易アプリ。
 
-  1. 調歩同期の構成(8N1 / 8E1 …、トーン、極性)
+  1. 伝送方式(HDLC か調歩同期か、トーン、極性)
   2. 機体GPS高度の基準(標高か、楕円体高か)
 
 **SDI出力は行わない**(REF不要・安全)。映像は音声取り込みのために
@@ -142,9 +142,11 @@ class LiveProbe:
 def headline(snap: dict) -> tuple[str, str]:
     """画面上部に出す2行(調歩同期 / 高度の基準)."""
     if snap["framing"] is None:
-        a = "調歩同期:  判定中…（電文をまだ読めていません）"
+        a = "伝送方式:  判定中…（電文をまだ読めていません）"
     else:
-        a = (f"調歩同期:  {snap['framing']}"
+        name = ("HDLC(AX.25)・NRZI" if snap["framing"] == "HDLC"
+                else "調歩同期 " + snap["framing"])
+        a = (f"伝送方式:  {name}"
              f"  {'【確定】' if snap['sure'] else '（暫定）'}"
              f"   {snap['packets']} 件")
     if snap["altitude"] == "不明":

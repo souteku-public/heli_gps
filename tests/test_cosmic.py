@@ -612,7 +612,7 @@ def test_live_probe_saves_a_result_file(tmp_path):
     _feed(probe, _interleaved(framing=("8N1", 8, "none"), alt=500))
     path = save_result(probe.snapshot(), "マップ ch4 / NNN ch3", str(tmp_path))
     text = open(path, encoding="utf-8").read()
-    assert "調歩同期:  8N1" in text and "高度の基準:  標高" in text
+    assert "伝送方式:  調歩同期 8N1" in text and "高度の基準:  標高" in text
     assert "■ 読めた電文の内容" in text
 
 
@@ -703,3 +703,108 @@ def test_live_probe_saves_recent_audio(tmp_path):
         data = np.frombuffer(w.readframes(100), "<i2")
     assert 29.0 <= secs <= 31.0                                # 直近30秒だけ
     assert abs(int(data[0]) - int(0.25 * 32767)) <= 1
+
+
+# ---------------- HDLC(AX.25)・NRZI : 実機で確認した伝送方式 ----------------
+
+
+def _hdlc_audio(n=12, alt=537, level0=1, speed_zero=False, with_crlf=False,
+                gap_s=0.5, fs=48000):
+    """実機と同じ形(バースト送出・HDLC/NRZI・AX.25 UI)の音声を作る."""
+    from cosmic_decoder.hdlc import ax25_ui, encode_frame
+    from nnn_decoder.modulator import msk_modulate
+    parts = [np.zeros(int(fs * 0.2))]
+    level = level0
+    for k in range(n):
+        pkt = make_mod(lat=35.20 + k * 1e-4, lon=139.03, alt=alt,
+                       g_head=108.2, g_pitch=-71.5, head_fom=0.11, station=1)
+        if speed_zero:
+            pkt = pkt[:26] + b"\x00\x00" + pkt[28:]
+        info = pkt if with_crlf else pkt[:-2]          # 実機は CR LF なし
+        lv = encode_frame(ax25_ui("CQ", "TEST", info), level=level)
+        level = lv[-1] ^ (k & 1)                       # バーストごとに極性が変わりうる
+        parts.append(msk_modulate(lv, fs, 1200) * 0.3)
+        parts.append(np.zeros(int(fs * gap_s)))        # 搬送波断
+    return np.concatenate(parts)
+
+
+def test_crc_x25_known_value():
+    from cosmic_decoder.hdlc import crc_x25
+    assert crc_x25(b"123456789") == 0x906E            # CRC-16/X.25 の検査値
+
+
+def test_hdlc_round_trip_with_bit_stuffing_and_either_polarity():
+    """1が続くデータ(スタッフィングが入る)でも、極性が逆でも復号できること."""
+    from cosmic_decoder.hdlc import HdlcDecoder, encode_frame
+    body = bytes([0xFF, 0xFF, 0x7E, 0x00, 0x3A, 0xFF, 0x7D, 0x55]) * 3
+    for level in (0, 1):
+        d = HdlcDecoder()
+        assert d.process(encode_frame(body, level=level)) == [body]
+        assert d.frames_ok == 1 and d.frames_bad == 0
+
+
+def test_hdlc_drops_frames_with_bad_fcs():
+    from cosmic_decoder.hdlc import HdlcDecoder, encode_frame
+    lv = encode_frame(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    lv[70] ^= 1                                        # 1ビット壊す
+    d = HdlcDecoder()
+    assert d.process(lv) == []
+    assert d.frames_ok == 0
+
+
+def test_ax25_addresses_are_decoded():
+    from cosmic_decoder.hdlc import ax25_ui, parse_ax25
+    ax = parse_ax25(ax25_ui("CQ", "TEST", b":MODxyz"))
+    assert ax is not None
+    assert (ax.dest, ax.source, ax.control, ax.pid) == ("CQ", "TEST", 0x03, 0xF0)
+    assert ax.info == b":MODxyz"
+
+
+def test_parse_info_accepts_frames_without_crlf():
+    """情報部は CR LF なし(実機)でも、あり(仕様書どおり)でも読めること."""
+    from cosmic_decoder.packet import parse_info
+    pkt = make_mod(lat=35.2056, lon=139.0312, alt=1296)
+    assert parse_info(pkt[:-2]).alt_m == 1296
+    assert parse_info(pkt).alt_m == 1296
+    with pytest.raises(ValueError):
+        parse_info(b"\x00" * 50)
+
+
+def test_map_pipeline_decodes_bursty_hdlc_audio():
+    """本番用デコーダが、バースト送出の音声から全フレームを読めること."""
+    from cosmic_decoder.pipeline import MapPipeline
+    x = _hdlc_audio(n=12)
+    p = MapPipeline(48000.0)
+    got = []
+    for i in range(0, len(x), 4800):
+        got += p.process(x[i:i + 4800])
+    assert len(got) == 12 and p.stats["frames_bad_fcs"] == 0
+    assert got[0].station == "NTV(JA04YP)" and got[0].alt_m == 537
+    assert got[0].gimbal_pitch == pytest.approx(-71.5)
+    assert (p.source, p.dest) == ("TEST", "CQ")
+
+
+def test_probe_identifies_hdlc_not_async():
+    """確認ツールが HDLC を見分け、調歩同期と取り違えないこと."""
+    from cosmic_decoder.probe import framing_verdict, report, run_trials
+    x = _hdlc_audio(n=25)
+    tr = run_trials(x, 48000.0)
+    best, sure = framing_verdict(tr)
+    assert best.framing == "HDLC" and sure and len(best.packets) == 25
+    lines = []
+    report(x, 48000.0, tr, out=lines.append)
+    text = "\n".join(lines)
+    assert "【HDLC(AX.25)・NRZI】" in text and "調歩同期(スタート/ストップビット)ではなく" in text
+
+
+def test_live_probe_headline_for_hdlc_with_ground_altitude():
+    from cosmic_decoder.probe_live import LiveProbe, headline
+    x = _hdlc_audio(n=25, alt=42, speed_zero=True)
+    m = np.zeros((len(x), 8))
+    m[:, 3] = x
+    probe = LiveProbe(48000.0, 4, 0, dem=ConstantElevation(40.0))
+    _feed(probe, m)
+    snap = probe.snapshot()
+    a, b = headline(snap)
+    assert "HDLC(AX.25)・NRZI" in a and "確定" in a
+    assert "標高" in b                                  # 42m と地面40m → 標高
