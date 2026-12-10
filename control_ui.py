@@ -30,20 +30,28 @@ from tkinter import colorchooser, ttk
 
 from nnn_decoder.osc import osc_message, osc_parse
 from nnn_decoder.geodesy import deg_to_dms_str
+from place_ui import PlacePanelMixin
 
 # 見た目・位置の既定を保存するファイル(control_ui.py と同じ場所)
 CONFIG_PATH = Path(__file__).with_name("ui_settings.json")
 
-# このUIは2つのアプリで共用する。**起動の入口・窓の題名・設定ファイル・
+# このUIは3つのアプリで共用する。**起動の入口・窓の題名・設定ファイル・
 # 通信ポートを分けてある**ので、取り違えて別のアプリを操作することはない。
-#   nnn    … 音声3ch(NNN)用。control_ui.py から起動
-#   cosmic … 音声4ch(マップ通信データ)用。cosmic_ui.py から起動
+#   nnn      … 音声3ch(NNN)用。control_ui.py から起動
+#   cosmic   … 音声4ch(マップ通信データ)用。cosmic_ui.py から起動
+#   landmark … 音声4ch・場所の名称を候補から選ぶ版。landmark_ui.py から起動
+# shot   = 撮影地点まわりの欄(出す位置・手入力)を出す
+# places = 「場所の候補」パネルを出す
 PROFILES = {
     "nnn": dict(title="ヘリGPS スーパー制御", config="ui_settings.json",
                 ctrl_port=9001, status_port=9002, audio_ch=3),
     "cosmic": dict(title="マップ通信データ（音声4ch）スーパー制御",
                    config="ui_settings_cosmic.json",
-                   ctrl_port=9011, status_port=9012, audio_ch=4),
+                   ctrl_port=9011, status_port=9012, audio_ch=4, shot=True),
+    "landmark": dict(title="場所名スーパー制御（音声4ch・候補から選ぶ）",
+                     config="ui_settings_landmark.json",
+                     ctrl_port=9021, status_port=9022, audio_ch=4,
+                     shot=True, places=True),
 }
 PROFILE = "nnn"
 
@@ -237,7 +245,7 @@ class OscClient:
         self._stop = True
 
 
-class ControlUI:
+class ControlUI(PlacePanelMixin):
     def __init__(self, root, osc):
         self.root = root
         self.osc = osc
@@ -251,6 +259,8 @@ class ControlUI:
         if isinstance(saved.get("shot"), dict):
             self.S.update({k: v for k, v in saved["shot"].items() if k in self.S})
         self._shot_text = ""
+        if self.P.get("places"):
+            self._init_places(saved)
         self.cur = "addr"                 # 配置の矢印キー操作の対象
         self.show_other_fonts = bool(saved.get("font_show_other", False))
         self.theme_mode = saved.get("theme", "light")
@@ -350,6 +360,8 @@ class ControlUI:
         self._build_applybar()        # 最下部(固定)
         self._build_status(self.root)  # その上に横一列で(固定)
         body = self._scrollable_body()
+        if self.P.get("places"):
+            self._build_candidates(body)   # いちばん使うので最上段に置く
         # 上段: 住所(左) / 配置プレビュー+受信状態(右)
         top = ttk.Frame(body); top.pack(fill="x", padx=10, pady=(4, 0))
         # grid で「住所」「住所の見せ方」を等幅、「配置」は固定幅にする。
@@ -461,7 +473,7 @@ class ControlUI:
                     if v == self.A["level"]), 1)
         self.level_var = self._menu(s, "住所の粒度", ADDRLEVEL, "Addrlevel", idx,
                                     on_extra=self._on_addr_level)
-        if self.profile == "cosmic":
+        if self.P.get("shot"):
             # マップ通信データは 1200bps 固定(HDLC)。ビットレートの選択は無い
             fr = self._row(s, "音声ch")
         else:
@@ -490,7 +502,7 @@ class ControlUI:
             e.bind("<Return>", act)
             ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
                        command=act).pack(side="left", padx=(4, 0))
-        if self.profile == "cosmic":
+        if self.P.get("shot"):
             self._build_shot(parent)
         self._build_addr_style(style_parent if style_parent is not None
                                else parent)
@@ -576,7 +588,7 @@ class ControlUI:
                         command=self._on_addr_style).pack(side="left")
 
         # 見本は2行に分けて、列幅を押し広げないようにする
-        if self.profile == "cosmic":
+        if self.P.get("shot"):
             self._build_shot_suffix(s)
 
         self.addr_sample_lbl = ttk.Label(s, text="", style="Muted.TLabel",
@@ -992,7 +1004,7 @@ class ControlUI:
         self.osc.send("/heli/ctrl/Addrsuffix", a["suffix"])
         self.osc.send("/heli/ctrl/Addrsuffixon", 1 if a["suffixon"] else 0)
         self.osc.send("/heli/ctrl/Addroffshoredrop", 1 if a["offshoredrop"] else 0)
-        if self.profile == "cosmic":
+        if self.P.get("shot"):
             self.osc.send("/heli/ctrl/Possource", self.S["source"])
             self.osc.send("/heli/ctrl/Shotfallback", self.S["fallback"])
             self.osc.send("/heli/ctrl/Shotsuffix", self.S["suffix"])
@@ -1000,6 +1012,8 @@ class ControlUI:
             # 出てしまうのを防ぐ(手入力の状態は保存もしない)。
             if not getattr(self, "manualon_var", None) or not self.manualon_var.get():
                 self.osc.send("/heli/ctrl/Manualon", 0)
+        if self.P.get("places"):
+            self._broadcast_places()
 
     # ---------- 設定の保存・呼出 ----------
     def _collect_settings(self) -> dict:
@@ -1007,6 +1021,7 @@ class ControlUI:
             "layers": {k: dict(v) for k, v in self.L.items()},
             "addr": dict(self.A),
             "shot": dict(self.S),
+            **({"places": dict(self.PL)} if self.P.get("places") else {}),
             "font_show_other": bool(self.show_other_fonts),
             "theme": self.theme_mode,
             "ui_scale": float(self.ui_scale),
@@ -1483,10 +1498,12 @@ class ControlUI:
         elif a == "/heli/shot" and len(args) >= 6:
             self._shot_text = self._describe_shot(*args[:6])
             self._refresh_dms()
+        elif a == "/heli/place" and len(args) >= 8 and self.P.get("places"):
+            self._on_place_status(args)
 
     def _refresh_dms(self):
         """状態帯の右端。音声4ch用では「いま何の位置を出しているか」を出す."""
-        if self.profile == "cosmic" and self._shot_text:
+        if self.P.get("shot") and self._shot_text:
             self.dms_lbl.config(text=self._shot_text)
         else:
             self.dms_lbl.config(text=f"{self._dms_text}　｜　{self._fix_text}")
@@ -1496,6 +1513,8 @@ class ControlUI:
         why = (reason or "").split("(")[0].split("。")[0][:28]
         if kind == "manual":
             head = "【手入力を表示中】"
+        elif kind == "place":
+            head = "【場所の名称を表示中】"
         elif kind == "shot":
             head = (f"撮影地点を表示中  俯角{depression:.0f}°・"
                     f"誤差 約{error_m:.0f}m")

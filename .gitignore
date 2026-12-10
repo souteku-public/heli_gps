@@ -9,3 +9,8 @@ ui_settings.json
 dem/
 dem_src/
 ui_settings_cosmic.json
+
+# 場所名スーパー(landmark)用。利用者の場所リストと設定はGit管理外、見本だけ同梱
+!places_sample.csv
+places.csv
+ui_settings_landmark.json

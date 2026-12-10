@@ -73,10 +73,11 @@ class CosmicStatusSender(base.StatusSender):
             pass
 
 
-def make_decoder(args):
+def make_decoder(args, cfg_cls=CosmicConfig, decoder_cls=CosmicDecoder):
+    """設定とデコーダを作る。場所名版(landmark_heli)はクラスだけ差し替えて使う."""
     from cosmic_decoder.dem import MeshElevation
     short = getattr(args, "addr_style", "short") == "short"
-    cfg = CosmicConfig(
+    cfg = cfg_cls(
         fs=args.rate, channel=args.channel, geo_mode=args.geo_mode,
         addr_level=args.addr_level,
         stale_timeout=args.stale_timeout, hold_timeout=args.hold_timeout,
@@ -94,7 +95,7 @@ def make_decoder(args):
         print("  範囲では**機体位置**を表示します(設定「撮影地点を出せないとき」)。", flush=True)
         print("  build_dem.bat で用意してください(docs/COSMIC_DEM.md §3)。", flush=True)
         print("=" * 62, flush=True)
-    return cfg, CosmicDecoder(cfg, dem)
+    return cfg, decoder_cls(cfg, dem)
 
 
 ENGINE = dict(make_decoder=make_decoder, status_cls=CosmicStatusSender,

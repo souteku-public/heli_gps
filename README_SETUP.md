@@ -193,22 +193,22 @@ heli_gps\
 
 用途に応じてバッチをダブルクリックしてください。**送出本体と制御UIが同時に起動**します。
 
-**アプリは2つあります。ヘリの音声のどちらを使うかで選びます。**
+**アプリは3つあります。ヘリの音声のどちらを使うか、何を出したいかで選びます。**
 
-| | **音声3ch（NNN）** | **音声4ch（マップ通信データ）** |
-|---|---|---|
-| 出す位置 | 機体の真下（「○○上空」） | **カメラが見ている場所**（撮影地点） |
-| 使える機体 | NNN系列の全機 | マップシステム搭載機のみ |
-| **V/K出し（Fill/Key）** | `start_heli_gst.bat` | `start_cosmic_gst.bat` |
-| **バーンイン** | `start_heli_burnin.bat` | `start_cosmic_burnin.bat` |
-| PC画面で確認（SDI出力なし） | `start_heli_preview.bat` | `start_cosmic_preview.bat` |
-| 制御UI | `control_ui.py` | `cosmic_ui.py` |
-| 事前準備 | ― | 標高タイル（`build_dem.bat`。`docs/COSMIC_DEM.md`） |
+| | **音声3ch（NNN）** | **音声4ch（マップ通信データ）** | **場所名（音声4ch・候補から選ぶ）** |
+|---|---|---|---|
+| 出すもの | 機体の真下の住所（「○○上空」） | **カメラが見ている場所**（撮影地点）の住所 | 撮影地点の住所。**候補から選ぶと場所の名称**（例: さいたまスーパーアリーナ） |
+| 使える機体 | NNN系列の全機 | マップシステム搭載機のみ | マップシステム搭載機のみ |
+| **V/K出し（Fill/Key）** | `start_heli_gst.bat` | `start_cosmic_gst.bat` | `start_landmark_gst.bat` |
+| **バーンイン** | `start_heli_burnin.bat` | `start_cosmic_burnin.bat` | `start_landmark_burnin.bat` |
+| PC画面で確認（SDI出力なし） | `start_heli_preview.bat` | `start_cosmic_preview.bat` | `start_landmark_preview.bat` |
+| 制御UI | `control_ui.py` | `cosmic_ui.py` | `landmark_ui.py` |
+| 事前準備 | ― | 標高タイル（`build_dem.bat`。`docs/COSMIC_DEM.md`） | 標高タイル＋場所リスト（`places.csv`。画面から追加・削除できます） |
 
-> 2つは**別のアプリ**です。窓の題名・設定ファイル・通信ポートを分けてあるので、
-> 片方の制御UIでもう片方を操作してしまうことはありません。
+> 3つは**別のアプリ**です。窓の題名・設定ファイル・通信ポートを分けてあるので、
+> ある制御UIで別のアプリを操作してしまうことはありません。
 > ただし SDI の入力は1つのアプリしか開けないため、**同時には起動できません**。
-> 音声4ch版の操作は `docs/USER_MANUAL.md` §11 を参照してください。
+> 音声4ch版の操作は `docs/USER_MANUAL.md` §11、場所名版は §12 を参照してください。
 
 以下は音声3ch（NNN）版の説明です。音声4ch版も出力まわりは同じです。
 
