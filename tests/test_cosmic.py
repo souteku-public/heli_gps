@@ -556,3 +556,86 @@ def test_probe_cli_end_to_end_with_nnn_cross_check(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "【8N1】" in out
     assert "NNN(GPS受信機)の高度との比較: 【楕円体高】" in out
+
+
+# ---------------- SDI取り込みからの確認(probe_live) ----------------
+
+
+def _interleaved(n_ch=8, mod_ch=4, nnn_ch=3, framing=("8E1", 8, "even"), alt=537):
+    """ch(mod_ch)にマップ通信データ、ch(nnn_ch)にNNNを載せた多チャンネル音声."""
+    from nnn_decoder.modulator import encode_position_to_audio
+    cos = _mod_audio(framing, n=30, alt=alt)
+    one = encode_position_to_audio(48000, alt_m=500)
+    nnn = np.tile(one, int(len(cos) / len(one)) + 1)[:len(cos)]
+    m = np.zeros((len(cos), n_ch))
+    m[:, mod_ch - 1] = cos
+    m[:, nnn_ch - 1] = nnn
+    return m
+
+
+def _feed(probe, m, block=4800):
+    for i in range(0, len(m), block):
+        probe.on_audio(m[i:i + block].reshape(-1), m.shape[1])
+
+
+def test_live_probe_reaches_both_verdicts_from_streamed_audio():
+    """取り込み音声を流し込むだけで、調歩同期と高度の基準が判定されること."""
+    from cosmic_decoder.probe_live import LiveProbe, headline
+    probe = LiveProbe(48000.0, channel=4, nnn_channel=3)
+    _feed(probe, _interleaved())
+    snap = probe.snapshot()
+    assert snap["framing"] == "8E1" and snap["sure"]
+    assert snap["altitude"] == "楕円体高"          # 537m vs NNN 500m
+    assert snap["levels"][3] > 0.1 and snap["levels"][0] == 0.0
+    a, b = headline(snap)
+    assert "8E1" in a and "確定" in a and "楕円体高" in b
+
+
+def test_live_probe_wrong_channel_then_switching_recovers():
+    """チャンネルが違えば読めず、切り替えると最初からやり直して読めること."""
+    from cosmic_decoder.probe_live import LiveProbe, headline
+    m = _interleaved(mod_ch=6)
+    probe = LiveProbe(48000.0, channel=4, nnn_channel=0)
+    _feed(probe, m)
+    snap = probe.snapshot()
+    assert snap["framing"] is None
+    assert "判定中" in headline(snap)[0] and "未判定" in headline(snap)[1]
+    probe.set_channels(6, 0)
+    assert probe.snapshot()["duration"] == 0.0     # やり直しになっている
+    _feed(probe, m)
+    assert probe.snapshot()["framing"] == "8E1"
+
+
+def test_live_probe_saves_a_result_file(tmp_path):
+    from cosmic_decoder.probe_live import LiveProbe, save_result
+    probe = LiveProbe(48000.0, 4, 3)
+    _feed(probe, _interleaved(framing=("8N1", 8, "none"), alt=500))
+    path = save_result(probe.snapshot(), "マップ ch4 / NNN ch3", str(tmp_path))
+    text = open(path, encoding="utf-8").read()
+    assert "調歩同期:  8N1" in text and "高度の基準:  標高" in text
+    assert "■ 読めた電文の内容" in text
+
+
+def test_live_probe_never_builds_an_sdi_output():
+    """確認ツールはSDI出力を行わないこと(REF不要で安全に使えるため)."""
+    from types import SimpleNamespace
+    from gst_heli import gst_subprocess as gs
+    from cosmic_decoder.probe_live import LiveProbe, start_capture
+    made = {}
+
+    class FakeBridge(gs.GstSubprocessBridge):
+        def start(self):
+            made["cmd"] = " ".join(self._build_cmd())
+
+    orig = gs.GstSubprocessBridge
+    gs.GstSubprocessBridge = FakeBridge
+    try:
+        args = SimpleNamespace(in_device=0, channels=8, vconnection="sdi",
+                               vmode="1080i5994", audio_port=5001,
+                               gst_bin="gst-launch-1.0")
+        start_capture(LiveProbe(), args, lambda s: None)
+    finally:
+        gs.GstSubprocessBridge = orig
+    assert "decklinkaudiosrc" in made["cmd"] and "channels=8" in made["cmd"]
+    assert "decklinkvideosink" not in made["cmd"]
+    assert "decklinkaudiosink" not in made["cmd"]

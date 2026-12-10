@@ -93,36 +93,82 @@ def dominant_tones(x: np.ndarray, fs: float, n: int = 3) -> list[float]:
     return out
 
 
+class Prober:
+    """音声を流し込みながら全組み合わせを並行して試す(収録・生取り込み共用).
+
+    ``feed()`` に1チャンネルぶんの音声を順に渡していくと、各構成で
+    読めた電文が ``trials`` にたまっていく。
+    """
+
+    #: トーンの見当をつけるために先頭から保持する音声の長さ[秒]
+    HEAD_SECONDS = 20.0
+    #: 構成ごとに保持する電文の上限(長時間まわしてもメモリを食わないように)
+    MAX_PACKETS = 20000
+
+    def __init__(self, fs: float, baud: int = 1200):
+        self.fs = float(fs)
+        self.samples = 0
+        self.peak = 0.0
+        self._head: list[np.ndarray] = []
+        self._head_len = 0
+        self.trials: list[Trial] = []
+        self._chains = []
+        for tname, fm, fsp in TONE_SETS:
+            for invert in (False, True):
+                dem = MSKDemodulator(self.fs, baud=baud, f_mark=fm,
+                                     f_space=fsp, invert=invert)
+                sets = []
+                for fname, nb, par in FRAMINGS:
+                    for msb in (False, True):
+                        t = Trial(tname, fm, fsp, invert, fname, nb, par, msb)
+                        sets.append((t, UartDecoder(nb, par), MapParser()))
+                        self.trials.append(t)
+                self._chains.append((dem, sets))
+
+    @property
+    def duration(self) -> float:
+        return self.samples / self.fs
+
+    def head_audio(self) -> np.ndarray:
+        return np.concatenate(self._head) if self._head else np.zeros(0)
+
+    def feed(self, x: np.ndarray) -> None:
+        x = np.asarray(x, dtype=np.float64)
+        if len(x) == 0:
+            return
+        now = self.samples / self.fs
+        self.samples += len(x)
+        self.peak = max(self.peak, float(np.max(np.abs(x))))
+        if self._head_len < self.HEAD_SECONDS * self.fs:
+            self._head.append(x.copy())
+            self._head_len += len(x)
+        for dem, sets in self._chains:
+            bits = dem.process(x)
+            if not bits:
+                continue
+            for t, uart, parser in sets:
+                data = bytes(c.value for c in uart.process(list(bits)))
+                if t.msb_first:
+                    data = data.translate(_REV8)
+                for pkt in parser.feed(data):
+                    t.packets.append((now, pkt))
+                if len(t.packets) > self.MAX_PACKETS:
+                    del t.packets[:len(t.packets) - self.MAX_PACKETS]
+                t.errors = parser.packets_error
+
+    def ranked(self) -> list[Trial]:
+        """読めた件数の多い順."""
+        return sorted(self.trials, key=lambda t: len(t.packets), reverse=True)
+
+
 def run_trials(x: np.ndarray, fs: float, baud: int = 1200,
                block_s: float = 0.1) -> list[Trial]:
-    """トーン×極性×調歩同期×ビット順の全組み合わせで復調する."""
-    trials: list[Trial] = []
+    """トーン×極性×調歩同期×ビット順の全組み合わせで復調する(収録用)."""
+    pr = Prober(fs, baud)
     block = max(1, int(fs * block_s))
-    for tname, fm, fsp in TONE_SETS:
-        for invert in (False, True):
-            dem = MSKDemodulator(fs, baud=baud, f_mark=fm, f_space=fsp,
-                                 invert=invert)
-            sets = []
-            for fname, nb, par in FRAMINGS:
-                for msb in (False, True):
-                    t = Trial(tname, fm, fsp, invert, fname, nb, par, msb)
-                    sets.append((t, UartDecoder(nb, par), MapParser()))
-                    trials.append(t)
-            for i in range(0, len(x), block):
-                bits = dem.process(x[i:i + block])
-                if not bits:
-                    continue
-                now = i / fs
-                for t, uart, parser in sets:
-                    data = bytes(c.value for c in uart.process(list(bits)))
-                    if t.msb_first:
-                        data = data.translate(_REV8)
-                    for pkt in parser.feed(data):
-                        t.packets.append((now, pkt))
-            for t, _u, parser in sets:
-                t.errors = parser.packets_error
-    trials.sort(key=lambda t: len(t.packets), reverse=True)
-    return trials
+    for i in range(0, len(x), block):
+        pr.feed(x[i:i + block])
+    return pr.ranked()
 
 
 def judge_altitude(diffs: list[float]) -> tuple[str, str]:
@@ -145,15 +191,70 @@ def judge_altitude(diffs: list[float]) -> tuple[str, str]:
     return "不明", desc + "。標高とも楕円体高とも言い切れない差です"
 
 
+def _ground_diffs(pk: list, dem) -> list[float]:
+    """地上区間(速度2kt未満)の (機体高度 − 地面の標高)."""
+    out = []
+    if dem is None:
+        return out
+    for p in pk:
+        if p.speed_kt < 2.0:
+            e = dem.elevation(p.lat, p.lon)
+            if e is not None:
+                out.append(p.alt_m - e)
+    return out
+
+
+def _nnn_diffs(packets: list, nnn: list) -> list[float]:
+    """同時刻(±1.5秒)のNNN高度との差."""
+    if not nnn:
+        return []
+    nt = np.array([t for t, _p in nnn])
+    out = []
+    for t, p in packets:
+        k = int(np.argmin(np.abs(nt - t)))
+        if abs(nt[k] - t) <= 1.5:
+            out.append(p.alt_m - nnn[k][1].alt_m)
+    return out
+
+
+def altitude_verdict(best: "Trial | None", dem=None, nnn=None) -> tuple[str, str]:
+    """高度の基準の総合判定 (判定, 根拠)。地上区間での比較を優先する."""
+    if best is None or not best.packets:
+        return "不明", "電文をまだ読めていません"
+    v, d = judge_altitude(_ground_diffs([p for _t, p in best.packets], dem))
+    if v != "不明":
+        return v, "地上区間と地面の標高: " + d
+    v, d = judge_altitude(_nnn_diffs(best.packets, nnn or []))
+    if v != "不明":
+        return v, "NNNの高度との比較: " + d
+    return "不明", "地上区間(標高タイルあり)か、NNN音声が必要です"
+
+
+def framing_verdict(trials: list) -> tuple["Trial | None", bool]:
+    """(最有力の構成, 確定と言えるか)。20件以上読めて次点が1割以下なら確定."""
+    if not trials or not trials[0].packets:
+        return None, False
+    best = trials[0]
+    second = len(trials[1].packets) if len(trials) > 1 else 0
+    return best, len(best.packets) >= 20 and second <= len(best.packets) * 0.1
+
+
 def _fmt_range(vals, unit="", nd=0) -> str:
     return f"{min(vals):.{nd}f}〜{max(vals):.{nd}f}{unit}" if vals else "-"
 
 
 def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
-           nnn: list | None = None, out=print) -> Trial | None:
-    """判定結果を表示する。採用した構成(読めなければ None)を返す."""
-    dur = len(x) / fs
-    out(f"音声: {dur:.1f} 秒 / {fs:.0f} Hz / レベル最大 {float(np.max(np.abs(x))):.3f}")
+           nnn: list | None = None, out=print, duration: float | None = None,
+           peak: float | None = None) -> Trial | None:
+    """判定結果を表示する。採用した構成(読めなければ None)を返す.
+
+    x はトーンの見当をつけるための音声(生取り込みでは先頭部分だけ渡し、
+    全体の長さとレベルは duration / peak で与える)。
+    """
+    dur = len(x) / fs if duration is None else duration
+    if peak is None:
+        peak = float(np.max(np.abs(x))) if len(x) else 0.0
+    out(f"音声: {dur:.1f} 秒 / {fs:.0f} Hz / レベル最大 {peak:.3f}")
     tones = dominant_tones(x, fs)
     if tones:
         out("強い周波数成分: " + " / ".join(f"{f:.0f}Hz" for f in tones)
@@ -217,7 +318,7 @@ def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
             out(f"      {desc}")
             out("      ※ 250mメッシュの平均標高との比較。屋上ヘリポートなどでは"
                 "建物の高さぶん大きく出ます")
-            judged = True
+            judged = verdict != "不明"
         else:
             out("   a) 地上区間はありますが、その地点の標高タイルがありません"
                 "(build_dem で用意すると判定できます)")
@@ -231,13 +332,7 @@ def report(x: np.ndarray, fs: float, trials: list[Trial], *, dem=None,
         out("   a) 地上にいる区間(速度2kt未満)が収録に含まれていません")
     # b) NNN(音声3ch)の高度との比較
     if nnn:
-        nt = np.array([t for t, _p in nnn])
-        diffs = []
-        for t, p in best.packets:
-            k = int(np.argmin(np.abs(nt - t)))
-            if abs(nt[k] - t) <= 1.5:
-                diffs.append(p.alt_m - nnn[k][1].alt_m)
-        verdict, desc = judge_altitude(diffs)
+        verdict, desc = judge_altitude(_nnn_diffs(best.packets, nnn))
         out(f"   b) NNN(GPS受信機)の高度との比較: 【{verdict}】")
         out(f"      {desc}")
         out("      ※ NNNの高度は10m刻みなので、±5m程度の粗さがあります")
