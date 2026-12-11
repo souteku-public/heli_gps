@@ -264,6 +264,9 @@ class ControlUI(PlacePanelMixin):
             self._init_places(saved)
         self.cur = "addr"                 # 配置の矢印キー操作の対象
         self.show_other_fonts = bool(saved.get("font_show_other", False))
+        # 見た目の欄を開いておくか。画面に収まらない場所名版は既定でたたむ
+        self._saved_look_open = bool(saved.get("look_open",
+                                               not PROFILES[PROFILE].get("places")))
         self.theme_mode = saved.get("theme", "light")
         self.ui_scale = float(saved.get("ui_scale", 2.0))
         self.super_text = ""              # 送出側から届いた実際のスーパー
@@ -420,6 +423,7 @@ class ControlUI(PlacePanelMixin):
             return
         self._palette = pal
         self.root._palette = pal
+        self._show_key()                  # ON/OFF ボタンの色もテーマに合わせる
         bg, ink = pal["bg"], pal["ink"]
         for w in self._themed:
             try:
@@ -493,22 +497,25 @@ class ControlUI(PlacePanelMixin):
                     command=lambda: self.osc.send("/heli/ctrl/Audiochan",
                                                   int(self.audiochan.get()) - 1)
                     ).pack(side="left")
-        for label, ctrl, dflt in (("表示書式", "Textformat", "{address}{suffix}"),
-                                  ("受信途絶時の表示", "Staletext", "")):
-            fr = self._row(s, label)
-            var = tk.StringVar(value=dflt)
-            e = ttk.Entry(fr, textvariable=var, width=14)
-            e.pack(side="left", fill="x", expand=True, padx=(4, 0))
-            act = lambda _e=None, v=var, cn=ctrl: self.osc.send(f"/heli/ctrl/{cn}", v.get())
-            e.bind("<Return>", act)
-            ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
-                       command=act).pack(side="left", padx=(4, 0))
+        self._entry_row(s, "表示書式", "Textformat", "{address}{suffix}")
         if self.P.get("shot"):
             self._build_shot(parent)
         else:
             self._build_manual(self._section(parent, "地名の手入力（即時反映）"))
         self._build_addr_style(style_parent if style_parent is not None
                                else parent)
+
+    def _entry_row(self, s, label, ctrl, dflt):
+        """文字を入れて Enter か「適用」で**すぐ**送る行."""
+        fr = self._row(s, label)
+        var = tk.StringVar(value=dflt)
+        e = ttk.Entry(fr, textvariable=var, width=14)
+        e.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        act = lambda _e=None, v=var, cn=ctrl: self.osc.send(f"/heli/ctrl/{cn}", v.get())
+        e.bind("<Return>", act)
+        ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
+                   command=act).pack(side="left", padx=(4, 0))
+        return var
 
     # ---------- 出す位置・手入力(音声4ch用) ----------
     def _build_shot(self, parent):
@@ -609,6 +616,8 @@ class ControlUI(PlacePanelMixin):
                                          justify="left")
         self.addr_sample_lbl.pack(anchor="w", padx=2, pady=(4, 2))
         self._update_addr_sample()
+        # 受信途絶時の表示(すぐ反映)。左の「住所」欄が縦に長いので、こちらに置く
+        self._entry_row(s, "受信途絶時の表示", "Staletext", "")
 
     def _build_shot_suffix(self, s):
         """撮影地点を出しているときの末尾の語(音声4ch用・即時反映)."""
@@ -682,7 +691,26 @@ class ControlUI(PlacePanelMixin):
 
     # ---------- 見た目(3項目を横並び) ----------
     def _build_look(self, parent):
-        s = self._section(parent, "見た目（項目ごとに設定）", padx=10)
+        """見た目(住所・時刻・局名のフォント等)。**たたんでおける**.
+
+        運用中はほとんど触らないので、画面に収まらないアプリ(場所名版)では
+        既定でたたんでおく。開閉の状態は「既定として保存」で保存される。
+        """
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill="x", padx=10, pady=(4, 0))
+        head = ttk.Frame(wrap)
+        head.pack(fill="x")
+        self.look_open = bool(self._saved_look_open)
+        # 他の欄の見出しと同じ細さの「押せる見出し」(ボタンにすると背が高くなる)
+        self.look_btn = ttk.Label(head, style="TLabelframe.Label", cursor="hand2")
+        self.look_btn.pack(side="left")
+        self.look_btn.bind("<Button-1>", lambda _e: self._toggle_look())
+        self.show_other_var = tk.BooleanVar(value=self.show_other_fonts)
+        ttk.Checkbutton(head, text="その他のフォントも表示（EULA要確認）",
+                        variable=self.show_other_var,
+                        command=self._reload_fonts).pack(side="right")
+        s = ttk.Frame(wrap)
+        self.look_body = s
         cols = ttk.Frame(s); cols.pack(fill="x", pady=0)
         self.on_vars, self.col_frames = {}, {}
         self.w = {k: {} for k, _l, _p in LAYERS}
@@ -693,6 +721,19 @@ class ControlUI(PlacePanelMixin):
             cols.columnconfigure(i, weight=1, uniform="look")
             self.col_frames[key] = col
             self._build_look_col(col, key, label)
+        self._show_look()
+
+    def _toggle_look(self):
+        self.look_open = not self.look_open
+        self._show_look()
+
+    def _show_look(self):
+        if self.look_open:
+            self.look_body.pack(fill="x")
+            self.look_btn.config(text="▼ 見た目（項目ごとに設定）　［クリックでたたむ］")
+        else:
+            self.look_body.pack_forget()
+            self.look_btn.config(text="▶ 見た目（項目ごとに設定）　［クリックで開く］")
 
     def _build_look_col(self, col, key, label):
         d = self.L[key]
@@ -1037,6 +1078,7 @@ class ControlUI(PlacePanelMixin):
             "shot": dict(self.S),
             **({"places": dict(self.PL)} if self.P.get("places") else {}),
             "font_show_other": bool(self.show_other_fonts),
+            "look_open": bool(getattr(self, "look_open", True)),
             "theme": self.theme_mode,
             "ui_scale": float(self.ui_scale),
         }
@@ -1307,6 +1349,21 @@ class ControlUI(PlacePanelMixin):
             self._render_text()
         self._update_boxes()
         self._update_pos_label()
+        self._mark_key_off()
+
+    def _mark_key_off(self) -> None:
+        """スーパーOFF中は、プレビューに「放送には出ていない」と大きく書く."""
+        c = getattr(self, "canvas", None)
+        if c is None:
+            return
+        c.delete("keyoff")
+        if getattr(self, "key_state", None) is False:
+            w, h = int(c.cget("width")), int(c.cget("height"))
+            c.create_rectangle(4, 4, w - 4, h - 4, outline="#ff3b30", width=4,
+                               tags=("keyoff",))
+            c.create_text(w / 2, 26, text="スーパーOFF（放送には出ていません）",
+                          fill="#ff3b30", font=(self._pal("family", ""), 14, "bold"),
+                          tags=("keyoff",))
 
     def _pv_layer(self, key: str):
         sc = self._pv_scale
@@ -1415,10 +1472,53 @@ class ControlUI(PlacePanelMixin):
             ttk.Button(ap, text="保存", width=3, style="Compact.TButton",
                        command=lambda i=i: self._save_preset(i)).pack(side="left",
                                                                       padx=(0, 14))
-        self.show_other_var = tk.BooleanVar(value=self.show_other_fonts)
-        ttk.Checkbutton(ap, text="その他のフォントも表示（EULA要確認）",
-                        variable=self.show_other_var,
-                        command=self._reload_fonts).pack(side="left", padx=(8, 0))
+        self._build_key(ap)
+
+    # ---------- スーパー出力 ON/OFF(Key) ----------
+    def _build_key(self, parent):
+        """スーパーを出す/消す。**押した瞬間に放送に反映**(決定は不要).
+
+        OFF は Key を全面OFF(テロップを全面透明)にする:
+          Fill/Key  … 外部キーヤーには背景だけが出る
+          バーンイン … 入力映像がそのまま出る
+        状態は送出側が持っていて /heli/key で知らせてくる。UIを開き直しても
+        放送中の状態は変えない(起動時に送らない)。届くまでは両方とも灰色。
+        """
+        fam = self._pal("family", "")
+        sz = self._palette.get("sz") if self._palette else None
+        f = (fam, sz(13) if sz else 13, "bold")
+        box = ttk.Frame(parent)
+        box.pack(side="left", padx=(6, 0))
+        ttk.Label(box, text="スーパー").pack(side="left", padx=(0, 6))
+        self.key_state = None             # 送出側の状態(None=まだ分からない)
+        self.key_on_btn = tk.Button(box, text="ON", width=5, font=f, relief="raised", pady=0,
+                                    command=lambda: self._send_key(True))
+        self.key_on_btn.pack(side="left")
+        self.key_off_btn = tk.Button(box, text="OFF", width=5, font=f, relief="raised", pady=0,
+                                     command=lambda: self._send_key(False))
+        self.key_off_btn.pack(side="left", padx=(4, 0))
+        self._show_key()
+
+    def _send_key(self, on: bool) -> None:
+        self.osc.send("/heli/ctrl/Keyon", 1 if on else 0)
+        self.key_state = on               # 送出側から届くまでの仮表示
+        self._show_key()
+        self._redraw_canvas()
+
+    def _show_key(self) -> None:
+        if not hasattr(self, "key_on_btn"):
+            return
+        neutral, fg = self._pal("btn", "#e5e5ea"), self._pal("ink", "#000000")
+        on_c, off_c = self._pal("ok", "#1a9d47"), self._pal("warn", "#d23b3b")
+        st = self.key_state
+        self.key_on_btn.config(bg=on_c if st is True else neutral,
+                               fg="#ffffff" if st is True else fg,
+                               activebackground=on_c,
+                               relief="sunken" if st is True else "raised")
+        self.key_off_btn.config(bg=off_c if st is False else neutral,
+                                fg="#ffffff" if st is False else fg,
+                                activebackground=off_c,
+                                relief="sunken" if st is False else "raised")
 
     # ---------- 受信状態 ----------
     def _build_status(self, parent):
@@ -1522,6 +1622,12 @@ class ControlUI(PlacePanelMixin):
             sats = "--" if args[2] < 0 else args[2]
             self._fix_text = f"測位 {fix}  衛星 {sats}"
             self._refresh_dms()
+        elif a == "/heli/key" and args:
+            st = bool(args[0])
+            if st != self.key_state:
+                self.key_state = st
+                self._show_key()
+                self._redraw_canvas()
         elif a == "/heli/shot" and len(args) >= 6:
             self._shot_text = self._describe_shot(*args[:6])
             self._refresh_dms()

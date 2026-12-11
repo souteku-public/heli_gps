@@ -54,6 +54,12 @@ class HeliConfig:
     # (受信が途切れていても出す)。起動時は必ず OFF(制御UIが送る)。
     manual_text: str = ""
     manual_on: bool = False
+    # スーパー出力の ON/OFF(Key)。OFF のあいだはテロップを全面透明にして出す:
+    #   Fill/Key … Key が全面黒になり、外部キーヤーは背景だけを出す
+    #   バーンイン … 入力映像をそのまま出す
+    # 送出アプリの起動時は ON。制御UIは起動時にこれを送らない(UIを開き直しても
+    # 放送中の状態を勝手に変えないため)。状態は送出側から /heli/key で知らせる。
+    key_on: bool = True
 
 
 FEET_PER_M = 1 / 0.3048

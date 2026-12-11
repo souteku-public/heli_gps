@@ -148,6 +148,12 @@ class OscControl:
         if name == "Staletext":
             c.stale_text = val
             return
+        if name == "Keyon":                  # スーパー出力 ON/OFF(Key)
+            on = bool(int(float(val)))
+            if on != c.key_on:
+                print(f"[key] スーパー出力 {'ON' if on else 'OFF(Key OFF)'}", flush=True)
+            c.key_on = on
+            return
         if name == "Manualtext":             # 地名の手入力(文字)
             c.manual_text = val or ""
             return
@@ -261,6 +267,8 @@ class StatusSender:
         self._last_send = now
         st = decoder.status()
         try:
+            # スーパー出力 ON/OFF(Key)。制御UIはこれで表示を合わせる
+            self._osc.send_raw("/heli/key", int(bool(decoder.cfg.key_on)))
             if st["lat"] is not None:
                 self._osc.send_raw("/heli/position", float(st["lat"]),
                                    float(st["lon"]), float(st["alt"]))
@@ -350,6 +358,10 @@ def make_engine(args, *, make_decoder=None, status_cls=None, ctrl_cls=None):
         # 位置・状態は受信中は定期的に送る(StatusSender側で間引き)。
         # 住所文字が安定しても control_ui が途絶表示にならないようにするため。
         status.send(decoder, text)
+        if not cfg.key_on:
+            # スーパー OFF(Key OFF): 全面透明のフレームを出す。いつも同じ配列を
+            # 返すので、送出側の変換(BGRA/AYUV)は1回だけで済む
+            return blank
         return cache["frame"]
 
     return dict(cfg=cfg, style=style, layers=layers,
