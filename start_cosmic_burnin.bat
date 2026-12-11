@@ -34,11 +34,13 @@ rem   Change this only if asked to - an empty value lets GStreamer decide,
 rem   which goes via RGB and clips white (235) and shifts colour.
 set "COMPFORMAT=auto"
 rem MARGIN = time allowance for the burn-in output (stutter vs delay).
-rem   normal (default) in-to-out delay about 140 ms (4 frames).
+rem   normal (default) the software reserves about 140 ms for processing.
+rem          The real SDI in-to-out delay is longer (board delay is added
+rem          and it is rounded up to whole frames) - measure it on site.
 rem   high   use this if the sender window keeps printing lines that
 rem          start with "[late]" (frames that missed their output slot).
 rem          Adds about 53 ms more delay.
-rem   low    the old behaviour: least delay (about 87 ms) but stutters
+rem   low    the old behaviour: least delay (about 87 ms reserved) but stutters
 rem          as soon as the PC is a little busy.
 rem   Video and audio are delayed by the same amount - lip sync is kept.
 set "MARGIN=normal"

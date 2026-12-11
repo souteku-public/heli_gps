@@ -143,7 +143,10 @@ python control_ui.py
     （gst 側で毎フレーム RGB→YUV 変換させない）。
   - `--burnin-margin low|normal|high`（バッチでは `MARGIN`）で時間の余裕を選ぶ。
     `compositor latency` と `decklinkvideosink processing-deadline` を増やすもので、
-    映像・音声とも同じだけ遅れる（normal: 入出力 約140ms / high: 約194ms / low: 約87ms）。
+    映像・音声とも同じだけ遅れる。パイプラインの latency は normal: 約140ms /
+    high: 約194ms / low: 約87ms（疑似入力での値。入力要素の遅延を1フレームと仮定）。
+    **SDI入力→SDI出力の実遅延ではない**: ボード内部の遅れが加わり、フレーム単位に
+    切り上げられる。実機では未計測。
   - DeckLink の「Late Frame / Dropped Frame」は GStreamer のデバッグログにしか出ない
     ため、`GST_DEBUG=decklinkvideosink:5` を自動で付けて件数だけ数え、
     コンソールに `[late]` 行として10秒ごとにまとめて出す（無ければ何も出さない）。
