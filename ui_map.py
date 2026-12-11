@@ -5,7 +5,7 @@
 
 音声4ch版(マップ通信データ)では**撮影地点**も描く:
 
-    赤い三角   機体(「機体」と高度を添える)
+    赤い三角   機体(「機体」と高度[フィート]を添える)
     黄色の十字 撮影地点(推定誤差の円と、いま放送に出している文字を添える)
     点線       機体 → 撮影地点(カメラの向き)
     灰色の十字 撮影地点(参考): 計算はできたが放送には使っていない
@@ -310,7 +310,8 @@ class MapWindow:
                              fill=self.heli, outline="#ffffff", width=1,
                              tags=("aircraft",))
             if self._shot_mode:
-                alt = f"  高度 {self._alt:.0f}m" if self._alt is not None else ""
+                alt = (f"  高度 {self._alt / 0.3048:,.0f}ft"
+                       if self._alt is not None else "")
                 # 文字は撮影地点と反対側に置く(点線や撮影地点の文字と重ならないよう)
                 left = False
                 dy = -14

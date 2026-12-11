@@ -35,10 +35,6 @@ class CosmicOscControl(base.OscControl):
                 else "aircraft"
         elif name == "Shotsuffix":
             c.shot_suffix = val or ""
-        elif name == "Manualtext":
-            c.manual_text = val or ""
-        elif name == "Manualon":
-            c.manual_on = bool(int(float(val)))
         elif name == "Mindepression":
             c.min_depression_deg = max(1.0, min(89.0, float(val)))
         elif name == "Geoid":
@@ -89,7 +85,8 @@ def make_decoder(args, cfg_cls=CosmicConfig, decoder_cls=CosmicDecoder):
         addr_suffix_on=not args.no_addr_suffix,
         position_source=args.position, shot_fallback=args.shot_fallback,
         shot_suffix=args.shot_suffix, min_depression_deg=args.min_depression,
-        headfom_reject=args.headfom_reject, geoid_height_m=args.geoid_height)
+        headfom_reject=args.headfom_reject, geoid_height_m=args.geoid_height,
+        offshore_min_m=getattr(args, "offshore_min_m", 1000.0))
     dem = MeshElevation(args.dem)
     if cfg.position_source == "shot" and not dem.available():
         print("=" * 62, flush=True)

@@ -148,6 +148,12 @@ class OscControl:
         if name == "Staletext":
             c.stale_text = val
             return
+        if name == "Manualtext":             # 地名の手入力(文字)
+            c.manual_text = val or ""
+            return
+        if name == "Manualon":               # 手入力を自動の住所より優先して出す
+            c.manual_on = bool(int(float(val)))
+            return
         if name == "Audiochan":
             c.channel = int(val)
             return
@@ -294,7 +300,8 @@ def make_engine(args, *, make_decoder=None, status_cls=None, ctrl_cls=None):
                          hold_timeout=getattr(args, "hold_timeout", 15.0),
                          drop_pref_suffix=short, drop_muni_suffix=False,
                          addr_sep="・" if short else "",
-                         addr_suffix_on=not getattr(args, "no_addr_suffix", False))
+                         addr_suffix_on=not getattr(args, "no_addr_suffix", False),
+                         offshore_min_m=getattr(args, "offshore_min_m", 1000.0))
         decoder = None
     style = SuperStyle(font_size=args.font_size)
     # 住所・時刻・局名の3レイヤ。住所レイヤは style と同一オブジェクトにして、
@@ -577,6 +584,8 @@ def build_parser():
                     help=argparse.SUPPRESS)          # calibrate 用: 計測ログの書き先
     ap.add_argument("--no-drop-monitor", action="store_true",
                     help="出力が間に合わなかったフレームの集計表示([late]行)を止める")
+    ap.add_argument("--offshore-min-m", type=float, default=1000.0,
+                    help="「沖」を付けるのは陸からこの距離[m]以上離れてから(既定1000)")
     ap.add_argument("--in-device", type=int, default=0)
     ap.add_argument("--out-device", type=int, default=0)
     # backend / subprocess方式のオプション

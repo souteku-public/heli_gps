@@ -505,6 +505,8 @@ class ControlUI(PlacePanelMixin):
                        command=act).pack(side="left", padx=(4, 0))
         if self.P.get("shot"):
             self._build_shot(parent)
+        else:
+            self._build_manual(self._section(parent, "地名の手入力（即時反映）"))
         self._build_addr_style(style_parent if style_parent is not None
                                else parent)
 
@@ -521,6 +523,15 @@ class ControlUI(PlacePanelMixin):
         self._menu(s, "出せないとき", SHOT_FALLBACK, "Shotfallback",
                    fb_idx, on_extra=lambda v: self.S.__setitem__("fallback", v))
 
+        self._build_manual(s)
+
+    # ---------- 地名の手入力(全アプリ共通) ----------
+    def _build_manual(self, s):
+        """自動の住所の代わりに出す文字。**すべて即時反映**(決定は不要).
+
+        起動時は必ず OFF(_broadcast_look が送る)。前回の文字が残ったまま
+        放送に出てしまうのを防ぐため、手入力の状態は保存もしない。
+        """
         fr = self._row(s, "手入力")
         self.manual_var = tk.StringVar(value="")
         e = ttk.Entry(fr, textvariable=self.manual_var, width=14)
@@ -528,6 +539,7 @@ class ControlUI(PlacePanelMixin):
 
         def send_manual(_e=None):
             self.osc.send("/heli/ctrl/Manualtext", self.manual_var.get())
+            self._refresh_dms()
         e.bind("<Return>", send_manual)
         ttk.Button(fr, text="適用", width=3, style="Compact.TButton",
                    command=send_manual).pack(side="left", padx=(4, 0))
@@ -538,6 +550,7 @@ class ControlUI(PlacePanelMixin):
             send_manual()                       # 文字を送ってから切り替える
             self.osc.send("/heli/ctrl/Manualon",
                           1 if self.manualon_var.get() else 0)
+            self._refresh_dms()
         ttk.Checkbutton(s, text="手入力を優先して出す",
                         variable=self.manualon_var,
                         command=toggle_manual).pack(anchor="w", pady=(2, 0))
@@ -1009,10 +1022,10 @@ class ControlUI(PlacePanelMixin):
             self.osc.send("/heli/ctrl/Possource", self.S["source"])
             self.osc.send("/heli/ctrl/Shotfallback", self.S["fallback"])
             self.osc.send("/heli/ctrl/Shotsuffix", self.S["suffix"])
-            # 手入力は**起動時は必ずOFF**。前回の文字が残ったまま放送に
-            # 出てしまうのを防ぐ(手入力の状態は保存もしない)。
-            if not getattr(self, "manualon_var", None) or not self.manualon_var.get():
-                self.osc.send("/heli/ctrl/Manualon", 0)
+        # 手入力は**起動時は必ずOFF**。前回の文字が残ったまま放送に
+        # 出てしまうのを防ぐ(手入力の状態は保存もしない)。全アプリ共通。
+        if not getattr(self, "manualon_var", None) or not self.manualon_var.get():
+            self.osc.send("/heli/ctrl/Manualon", 0)
         if self.P.get("places"):
             self._broadcast_places()
 
@@ -1489,7 +1502,7 @@ class ControlUI(PlacePanelMixin):
             self._redraw_canvas()
         elif a == "/heli/position" and len(args) >= 3:
             lat, lon, alt = args[0], args[1], args[2]
-            self.info_lbl.config(text=f"緯度 {lat:.6f}  経度 {lon:.6f}  高度 {alt:.0f}m")
+            self.info_lbl.config(text=f"緯度 {lat:.6f}  経度 {lon:.6f}  高度 {feet_text(alt)}")
             self._dms_text = (f"DMS  緯度 {deg_to_dms_str(lat)}  "
                               f"経度 {deg_to_dms_str(lon)}")
             self._refresh_dms()
@@ -1533,10 +1546,19 @@ class ControlUI(PlacePanelMixin):
         except Exception:
             pass
 
+    def _manual_on_air(self) -> bool:
+        v = getattr(self, "manualon_var", None)
+        m = getattr(self, "manual_var", None)
+        return bool(v is not None and v.get() and m is not None and m.get().strip())
+
     def _refresh_dms(self):
         """状態帯の右端。音声4ch用では「いま何の位置を出しているか」を出す."""
+        if not hasattr(self, "dms_lbl"):
+            return
         if self.P.get("shot") and self._shot_text:
             self.dms_lbl.config(text=self._shot_text)
+        elif self._manual_on_air():
+            self.dms_lbl.config(text=f"【手入力を表示中】　｜　{self._dms_text}")
         else:
             self.dms_lbl.config(text=f"{self._dms_text}　｜　{self._fix_text}")
 
@@ -1557,6 +1579,11 @@ class ControlUI(PlacePanelMixin):
         else:
             head = "表示なし" + (f"（{why}）" if why else "")
         return head + (f"　｜　機体 {station}" if station else "")
+
+
+def feet_text(alt_m) -> str:
+    """高度[m] → 「1,234ft」(機体の高度はフィートで表記する)."""
+    return f"{alt_m / 0.3048:,.0f}ft"
 
 
 def main(profile: str = "nnn"):

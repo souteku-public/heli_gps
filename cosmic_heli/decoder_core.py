@@ -30,7 +30,7 @@ import numpy as np
 from cosmic_decoder.dem import Elevation, MeshElevation
 from cosmic_decoder.geolocate import ShotConfig, ShotPoint, shooting_point
 from cosmic_decoder.pipeline import MapPipeline
-from gst_heli.decoder_core import HeliConfig, HeliDecoder
+from gst_heli.decoder_core import HeliConfig, HeliDecoder, feet
 from nnn_decoder.geocode import AsyncReverseGeocoder
 
 INS_NAVIGATING = 7          # INSモード: AirNavigation(航法中)
@@ -42,8 +42,6 @@ class CosmicConfig(HeliConfig):
     position_source: str = "shot"     # "shot"=撮影地点 / "aircraft"=機体位置
     shot_fallback: str = "aircraft"   # 撮影地点を出せないとき
     shot_suffix: str = ""             # 撮影地点のとき末尾に付ける語(例「付近」)
-    manual_text: str = ""             # 手入力の文字
-    manual_on: bool = False           # 手入力を自動の住所より優先する
     # 撮影地点の計算条件
     min_depression_deg: float = 15.0
     headfom_reject: float = 10.0
@@ -56,7 +54,7 @@ class CosmicDecoder(HeliDecoder):
     def __init__(self, cfg: CosmicConfig, dem: Elevation | None = None):
         self.cfg = cfg
         self._pipe = MapPipeline(cfg.fs)
-        self._geo = AsyncReverseGeocoder(mode=cfg.geo_mode)
+        self._geo = AsyncReverseGeocoder(mode=cfg.geo_mode, coast_m=cfg.offshore_min_m)
         self._lock = threading.Lock()
         self._last_pkt = None
         self._last_time = 0.0
@@ -128,18 +126,13 @@ class CosmicDecoder(HeliDecoder):
             suffix = c.shot_suffix
         try:
             return c.text_format.format(
-                address=addr_s, suffix=suffix, alt=f"{pkt.alt_m:.0f}",
+                address=addr_s, suffix=suffix, alt=f"{feet(pkt.alt_m)}",
+                alt_m=f"{pkt.alt_m:.0f}",
                 lat=f"{pkt.lat:.5f}", lon=f"{pkt.lon:.5f}", sats="-",
                 station=pkt.station, speed=f"{pkt.speed_kt:.0f}",
                 zoom=f"{pkt.zoom:.1f}")
         except Exception:
             return addr_s + suffix
-
-    def current_text(self) -> str:
-        c = self.cfg
-        if c.manual_on and c.manual_text:
-            return c.manual_text                    # 手入力が最優先
-        return super().current_text()
 
     # ---- 状態(制御UIへ) ----
     def status(self) -> dict:

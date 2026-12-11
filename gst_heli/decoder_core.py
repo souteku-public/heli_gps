@@ -47,6 +47,21 @@ class HeliConfig:
     # 受信が途切れても直近スーパーを保持する秒数(音声の瞬断でテロップが
     # 消えないようにする)。この時間を過ぎたら stale_text に切り替える。
     hold_timeout: float = 15.0
+    # 「沖」「沿岸」を付けるのは、陸(海岸線)からこの距離[m]以上離れてから。
+    # 港内や岸沿いの海上では、いちばん近い市町村名をそのまま出す。
+    offshore_min_m: float = 1000.0
+    # 地名の手入力。manual_on のあいだ、自動の住所の代わりに manual_text を出す
+    # (受信が途切れていても出す)。起動時は必ず OFF(制御UIが送る)。
+    manual_text: str = ""
+    manual_on: bool = False
+
+
+FEET_PER_M = 1 / 0.3048
+
+
+def feet(alt_m) -> int:
+    """高度[m] → フィート(整数)."""
+    return int(round(alt_m * FEET_PER_M))
 
 
 class HeliDecoder:
@@ -55,7 +70,7 @@ class HeliDecoder:
     def __init__(self, cfg: HeliConfig):
         self.cfg = cfg
         self._pipe = DecoderPipeline(cfg.fs, baud=cfg.baud, datum=cfg.datum)
-        self._geo = AsyncReverseGeocoder(mode=cfg.geo_mode)
+        self._geo = AsyncReverseGeocoder(mode=cfg.geo_mode, coast_m=cfg.offshore_min_m)
         self._lock = threading.Lock()
         self._last_pkt = None
         self._last_time = 0.0
@@ -119,7 +134,8 @@ class HeliDecoder:
             return c.text_format.format(
                 address=addr_s,
                 suffix=suffix,
-                alt=f"{pkt.alt_m:.0f}",
+                alt=f"{feet(pkt.alt_m)}",          # 高度はフィート
+                alt_m=f"{pkt.alt_m:.0f}",
                 lat=f"{pkt.lat_wgs84:.5f}",
                 lon=f"{pkt.lon_wgs84:.5f}",
                 sats=pkt.satellites if pkt.satellites is not None else "-",
@@ -133,6 +149,8 @@ class HeliDecoder:
         受信中は最新の住所を表示。受信が途切れても hold_timeout 以内なら
         直近スーパーを保持し、音声の瞬断でテロップが消えないようにする。
         """
+        if self.manual_active():
+            return self.cfg.manual_text             # 手入力が最優先
         now = time.monotonic()
         with self._lock:
             pkt = self._last_pkt
@@ -147,6 +165,10 @@ class HeliDecoder:
         if self._held_text and (now - self._held_time) <= self.cfg.hold_timeout:
             return self._held_text
         return self.cfg.stale_text
+
+    def manual_active(self) -> bool:
+        c = self.cfg
+        return bool(c.manual_on and c.manual_text)
 
     def status(self) -> dict:
         with self._lock:
@@ -164,6 +186,7 @@ class HeliDecoder:
             "sats": pkt.satellites if pkt else None,
             "address": self.address_text() or None,
             "packets_ok": self.packets_ok,
+            "manual": self.manual_active(),
         }
 
     def boundary_lookup(self):

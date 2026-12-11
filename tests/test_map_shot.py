@@ -110,7 +110,7 @@ def test_map_draws_aircraft_shooting_point_and_line_of_sight(monkeypatch, tmp_pa
         root.update()
         c = mw.canvas
         texts = [c.itemcget(i, "text") for i in c.find_all() if c.type(i) == "text"]
-        assert any(t.startswith("機体") and "610m" in t for t in texts)
+        assert any(t.startswith("機体") and "2,001ft" in t for t in texts), "高度はフィート"
         assert any(t.startswith("撮影地点") and "さいたま市" in t for t in texts)
         assert c.find_withtag("los") and c.find_withtag("aircraft") and c.find_withtag("legend")
         assert "水平 1.29km" in mw.info.cget("text")
@@ -151,3 +151,43 @@ def test_map_for_the_3ch_app_is_unchanged(monkeypatch, tmp_path):
         assert not c.find_withtag("shot") and not c.find_withtag("shot_none")
     finally:
         root.destroy()
+
+
+def test_3ch_ui_has_a_manual_place_name_and_shows_feet(monkeypatch, tmp_path):
+    import queue as _q
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("画面の無い環境")
+    import control_ui
+    monkeypatch.setattr(control_ui, "PROFILE", "nnn")
+    monkeypatch.setattr(control_ui, "CONFIG_PATH", tmp_path / "ui.json")
+    sent = []
+    osc = type("Osc", (), {"send": lambda self, a, *v: sent.append((a, *v)),
+                           "inbox": _q.Queue(), "close": lambda self: None})()
+    try:
+        ui = control_ui.ControlUI(root, osc)
+        assert ("/heli/ctrl/Manualon", 0) in sent, "起動時は必ず手入力OFF"
+        assert hasattr(ui, "manual_var") and hasattr(ui, "manualon_var")
+        ui.manual_var.set("東京湾アクアライン")
+        ui.manualon_var.set(True)
+        sent.clear()
+        # チェックボックスの操作と同じ処理
+        cb = [w for w in _walk(root) if w.winfo_class() == "TCheckbutton"
+              and "手入力を優先して出す" in str(w.cget("text"))][0]
+        cb.invoke()                      # → OFF
+        cb.invoke()                      # → ON
+        assert ("/heli/ctrl/Manualtext", "東京湾アクアライン") in sent
+        assert sent[-1] == ("/heli/ctrl/Manualon", 1)
+        ui._on_status("/heli/position", [35.6, 139.9, 300.0])
+        assert "高度 984ft" in ui.info_lbl.cget("text")
+        assert "手入力を表示中" in ui.dms_lbl.cget("text")
+    finally:
+        root.destroy()
+
+
+def _walk(w):
+    yield w
+    for c in w.winfo_children():
+        yield from _walk(c)

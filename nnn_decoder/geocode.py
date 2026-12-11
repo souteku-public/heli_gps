@@ -287,12 +287,66 @@ class OfflineMuniLookup:
                 best_d2, best_cd = d2, cd
         return best_cd
 
-    def locate(self, lat: float, lon: float) -> tuple[Optional[str], bool]:
-        """(市町村コード, 海上フラグ) を返す. 内陸=False, 海上=True."""
+    @staticmethod
+    def _min_dist_m_to_rings(lon, lat, rings) -> float:
+        """点から境界線(辺)までの最短距離[m]. 頂点だけでなく辺の途中も見る.
+
+        境界データは頂点の間隔が数百mあることがあり、頂点だけで測ると
+        海岸線までの距離を大きく見積もってしまうため。
+        """
+        import numpy as np
+        kx = 111320.0 * math.cos(math.radians(lat))
+        ky = 110540.0
+        best = float("inf")
+        for xs, ys in rings:
+            x = (np.asarray(xs, dtype=np.float64) - lon) * kx
+            y = (np.asarray(ys, dtype=np.float64) - lat) * ky
+            if len(x) < 2:
+                if len(x):
+                    best = min(best, float(np.hypot(x[0], y[0])))
+                continue
+            x0, y0, x1, y1 = x[:-1], y[:-1], x[1:], y[1:]
+            dx, dy = x1 - x0, y1 - y0
+            ll = dx * dx + dy * dy
+            t = np.where(ll > 0, -(x0 * dx + y0 * dy) / np.where(ll > 0, ll, 1.0), 0.0)
+            t = np.clip(t, 0.0, 1.0)
+            d = np.hypot(x0 + t * dx, y0 + t * dy)
+            best = min(best, float(d.min()))
+        return best
+
+    def nearest(self, lat: float, lon: float) -> tuple[Optional[str], float]:
+        """最寄りの市町村コードと、その境界線(＝海上なら海岸線)までの距離[m]."""
+        coslat = math.cos(math.radians(lat))
+        scored = []
+        for i, (cd, rings, bb) in enumerate(self._geoms):
+            dx = max(bb[0] - lon, 0.0, lon - bb[2])
+            dy = max(bb[1] - lat, 0.0, lat - bb[3])
+            scored.append((math.hypot(dx * coslat * 111320.0, dy * 110540.0), i))
+        scored.sort(key=lambda t: t[0])
+        best_cd, best_d = None, float("inf")
+        for dbb, i in scored[:40]:
+            if dbb > best_d:
+                break  # 外接矩形までの距離が既知最良を超えたら打ち切り
+            cd, rings, _bb = self._geoms[i]
+            d = self._min_dist_m_to_rings(lon, lat, rings)
+            if d < best_d:
+                best_d, best_cd = d, cd
+        return best_cd, best_d
+
+    def locate(self, lat: float, lon: float,
+               coast_m: float = 0.0) -> tuple[Optional[str], bool]:
+        """(市町村コード, 海上フラグ) を返す. 内陸=False, 海上=True.
+
+        coast_m: 陸からこの距離[m]未満の水上は「陸」とみなす(沖を付けない)。
+        """
         cd = self.lookup_cd(lat, lon)
         if cd is not None:
             return cd, False
-        return self.nearest_cd(lat, lon), True
+        if coast_m <= 0:
+            return self.nearest_cd(lat, lon), True
+        cd, dist = self.nearest(lat, lon)
+        self.last_coast_dist_m = dist
+        return cd, dist >= coast_m
 
     def geoms_in_view(self, lon0: float, lat0: float, lon1: float, lat1: float):
         """ビュー矩形(lon0..lon1, lat0..lat1)と交差する自治体を返す(地図描画用).
@@ -322,8 +376,15 @@ class ReverseGeocoder:
     mode="offline"(既定)ならインターネット不要で市区町村まで解決する。
     """
 
+    # 沖を付けるのは陸からこの距離以上離れてから(港内・岸沿いでは付けない)。
+    # 一度「沖」になったら、HYSTERESIS 分だけ岸に寄るまで戻さない
+    # (境目をなぞって飛ぶときに「沖」が付いたり消えたりしないように)。
+    COAST_M = 1000.0
+    COAST_HYSTERESIS_M = 200.0
+
     def __init__(self, min_move_m: float = 150.0, min_interval_s: float = 1.0,
-                 timeout_s: float = 3.0, mode: str = "offline"):
+                 timeout_s: float = 3.0, mode: str = "offline",
+                 coast_m: float = COAST_M):
         self._muni = _load_muni_table()
         self._gun = _load_gun_table()
         self.mode = mode
@@ -342,6 +403,7 @@ class ReverseGeocoder:
         self._last_time = 0.0
         self.current: Optional[Address] = None
         self.error_count = 0
+        self.coast_m = float(coast_m)
 
     def muni_name(self, muni_cd: str) -> Optional[tuple[str, str]]:
         e = self._muni.get(str(int(muni_cd))) if muni_cd else None
@@ -374,7 +436,10 @@ class ReverseGeocoder:
                        gun=self.gun_name(muni_cd))
 
     def _lookup_offline(self, lat: float, lon: float) -> Optional[Address]:
-        cd, offshore = self._offline.locate(lat, lon)
+        coast = self.coast_m
+        if coast > 0 and self.current is not None and self.current.offshore:
+            coast = max(0.0, coast - self.COAST_HYSTERESIS_M)
+        cd, offshore = self._offline.locate(lat, lon, coast_m=coast)
         if cd is None:
             return None
         names = self.muni_name(cd)
