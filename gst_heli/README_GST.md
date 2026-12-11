@@ -156,6 +156,15 @@ python control_ui.py
     乱れとして数えるもの: videoaggregator の「replacing old buffer」（合成が入力を捨てた。
     **QoS も出ず、運用中の監視では見えない**）、basesink の too late、DeckLink の
     Late/Dropped Frame、decklinkvideosrc の取りこぼし、gst-launch `-m` の qos。
+  - **出力の位相合わせ（GStreamer 1.26 以降で必須）**: 1.26+ の decklinkvideosink は
+    表示予定時刻 R（= pts + パイプライン遅延）の 30ms 前に起き、R をフレームの区切りに
+    **切り捨てて** ScheduleVideoFrame する。位相 φ = R mod 1フレーム が 30ms − 目覚めの遅れ
+    より大きいと、切り捨てた区切りは予約時点で過ぎている（実機 1.28: 合成100・出力100 で
+    φ = 33.2ms、毎フレーム Late Frame）。φ は「遅延 mod 1フレーム」だけで決まるので、
+    processing-deadline を φ = 4ms になる値（ns 単位）に切り上げる（`aligned_deadline_ns`）。
+    計測ツールは 1.26+ の「Scheduling video frame … sync time … clock time」行から
+    実際の φ と余り（予約した区切り − 予約した時刻）を読み、φ がそろわない段は採らない。
+    1.24 は切り捨てない（R をそのまま予約）ので無害。運用中の監視は INFO（`decklinkvideosink:4`）。
   - 運用中は gst-launch を `-m` で起動し、qos メッセージ（要素名ごと）と DeckLink の
     Late/Dropped Frame を数えて `[late]` 行に出す。
   - Windows: gst-launch を HIGH_PRIORITY_CLASS で起動し、送出本体は ABOVE_NORMAL。

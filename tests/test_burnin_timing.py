@@ -56,7 +56,7 @@ def test_bridge_applies_the_margin_to_the_pipeline(tmp_path):
     f.write_text(json.dumps({"comp_ms": 45, "deadline_ms": 60}), encoding="utf-8")
     cmd = _cmd(margin="auto", margin_file=str(f))
     assert "compositor name=comp background=black latency=45000000 " in cmd
-    assert "processing-deadline=60000000" in cmd
+    assert f"processing-deadline={gs.aligned_deadline_ns(45, 60)}" in cmd
 
 
 def test_calibration_result_is_per_pc_and_not_tracked():
@@ -262,15 +262,19 @@ def test_periodic_slips_point_to_a_clock_problem():
 class FakeRunner:
     """送出の代わり。(合成, 出力) ごとに決めた乱れを返す."""
 
-    def __init__(self, need_comp=40, need_dl=40, comp_slack=70.0, always=0):
+    def __init__(self, need_comp=40, need_dl=40, comp_slack=70.0, always=0,
+                 phase_for=None):
         self.need_comp, self.need_dl = need_comp, need_dl
         self.comp_slack, self.always = comp_slack, always
+        self.phase_for = phase_for          # 出力の処理期限 → 位相(ms)。None なら位相の記録なし
         self.calls = []
 
     def __call__(self, app, passthrough, c, d, secs, workdir, tag, log=print):
         self.calls.append((tag, c, d, secs))
         st = cal.Stats(comp_slack_ms=[] if self.comp_slack is None
                        else [self.comp_slack - (100 - c)], frames=1)
+        if self.phase_for is not None:
+            st.phases_ms = [self.phase_for(d)]
         if c < self.need_comp:
             st.input_drops = 1
         if d < self.need_dl:
@@ -286,20 +290,20 @@ def test_calibrate_finds_the_least_delay_and_confirms_it(tmp_path):
     r = FakeRunner(need_comp=40, need_dl=40, comp_slack=70.0)
     res = cal.calibrate("gst_heli.app", ["--channel", "2"], 10, 5, 20,
                         out_path=str(out), log=lambda s: None, runner=r)
-    # 合成: 100 − (70 − 16.7) = 47ms。出力: 20✕ → 40○ → 安全分で60
-    assert (res["comp_ms"], res["deadline_ms"]) == (47, 60)
-    assert [t for t, *_ in r.calls] == ["measure", "search_47_20", "search_47_40", "confirm0"]
+    # 合成: 100 − (70 − 16.7) = 47ms。出力: 10✕ → 44○ → 安全分で1段上の77
+    assert (res["comp_ms"], res["deadline_ms"]) == (47, 77)
+    assert [t for t, *_ in r.calls] == ["measure", "search_47_10", "search_47_44", "confirm0"]
     assert r.calls[-1][3] == 20, "確認は長めに"
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert (saved["comp_ms"], saved["deadline_ms"]) == (47, 60)
-    assert gs.resolve_margin("auto", str(out))[:2] == (47, 60)
+    assert (saved["comp_ms"], saved["deadline_ms"]) == (47, 77)
+    assert gs.resolve_margin("auto", str(out))[:2] == (47, 77)
 
 
 def test_calibrate_raises_the_compositor_wait_when_inputs_are_dropped(tmp_path):
     r = FakeRunner(need_comp=70, need_dl=20, comp_slack=70.0)
     res = cal.calibrate("x", [], 10, 5, 20, out_path=str(tmp_path / "m.json"),
                         log=lambda s: None, runner=r)
-    assert res["comp_ms"] >= 70 and res["deadline_ms"] == 40
+    assert res["comp_ms"] >= 70 and res["deadline_ms"] == 77
 
 
 def test_calibrate_gives_up_and_explains_a_clock_problem(tmp_path):
@@ -462,3 +466,81 @@ def test_frames_reaching_the_output_after_their_time_count_as_slips(tmp_path):
     assert st.sink_late == 1 and st.slips == 1
     assert "出力の締め切りを過ぎて到着 1" in st.describe_slips()
     assert st.min_sink() == pytest.approx(-4.0)
+
+
+# ---------------- GStreamer 1.26 以降の DeckLink 出力(実機のログから) ----------------
+
+# 実機(Windows・GStreamer 1.28)の計測ログから抜粋した行
+REAL_128 = """\
+0:00:14.822746200      16348       3464 DEBUG      decklinkvideosink gstdecklinkvideosink.cpp:1451:gst_decklink_video_sink_convert_to_internal_clock:<vout> Output timestamp 0:00:14.647766666 using clock epoch 0:00:00.000000000
+0:00:14.822759000      16348       3464 DEBUG      decklinkvideosink gstdecklinkvideosink.cpp:2241:gst_decklink_video_sink_render:<vout> Video frame 000001E06D3E6610 is being scheduled late and may be dropped
+0:00:14.822769600      16348       3464 DEBUG      decklinkvideosink gstdecklinkvideosink.cpp:2247:gst_decklink_video_sink_render:<vout> Scheduling video frame 000001E06D3E6610 at 0:00:14.614599708 with duration 0:00:00.033366666 sync time 0:00:14.617766666 clock time 0:00:14.619150001
+0:00:14.847671800      16348       6552 DEBUG             aggregator gstaggregator.c:968:gst_aggregator_wait_and_check:<comp> possibly waiting for clock to reach 0:00:14.848066666 (base 0:00:00.000000000 start 0:00:14.681333333 latency 0:00:00.166733333 current 0:00:14.644110001)
+0:00:14.878178000      16348       6552 DEBUG             aggregator gstaggregator.c:985:gst_aggregator_wait_and_check:<comp> clock returned 2 (jitter: -0:00:00.203916665)
+0:00:14.885034500      16348      14124 INFO       decklinkvideosink gstdecklinkvideosink.cpp:681:GStreamerVideoOutputCallback::ScheduledFrameCompleted:<vout> Late Frame 000001E06D3E6610 running time 0:00:14.647766666
+"""
+
+
+def test_parse_log_reads_the_windows_gstreamer_128_lines(tmp_path):
+    """実機のログ: 関数名が "クラス::関数" の行、base 0、1.26 以降の予約の記録を読めること."""
+    p = tmp_path / "w.log"
+    p.write_text(REAL_128.replace("\n", "\r\n"), encoding="utf-8")
+    st = cal.parse_log(str(p), warmup_s=0, cooldown_s=0)
+    assert st.dl_late == 1, "Late Frame(クラス::関数 の行)を数える"
+    # 予約した区切り 14.6146 は、予約した時刻 14.6192 より 4.6ms 前 = 遅れ
+    assert st.sink_slack_ms == [pytest.approx(-4.55, abs=0.01)]
+    # 表示予定 14.6478 は区切り 14.6146 の 33.2ms 後ろ = 位相がほぼ1フレーム(全フレーム遅れの原因)
+    assert st.phase() == pytest.approx(33.17, abs=0.01)
+    assert not cal.phase_ok(st)
+    # 合成: 締め切り 14.8481 − (14.6441 + 0.0305 待った) = 173ms 前に入力が届いていた
+    assert st.min_comp() == pytest.approx(173.4, abs=0.1)
+    assert st.frames == 1
+
+
+def test_quick_check_counts_decklink_scheduling_as_output_records(tmp_path):
+    p = tmp_path / "w.log"
+    p.write_text(REAL_128, encoding="utf-8")
+    qc = cal.quick_check(str(p))
+    assert qc["sink"] == 1 and qc["agg_wait"] == 1 and qc["unparsed_sample"] == []
+
+
+@pytest.mark.parametrize("comp,dl", [(0, 10), (0, 44), (33, 40), (67, 60), (100, 100),
+                                     (47, 77), (0, 0), (250, 300)])
+def test_output_deadline_is_aligned_to_the_frame_grid(comp, dl):
+    """遅延の合計が「1フレームの整数倍 + 4ms」になるよう、出力の処理期限を切り上げる."""
+    fd = gs.frame_ns("30000/1001")
+    d = gs.aligned_deadline_ns(comp, dl)
+    assert dl * 1e6 <= d < dl * 1e6 + fd, "切り上げは1フレーム未満"
+    total = fd + comp * 1_000_000 + d                 # 入力1フレーム + 合成 + 出力
+    assert total % fd == pytest.approx(4_000_000, abs=2)
+    # 実機の値: 合成100・出力100 だと位相 33.2ms(全フレーム遅れ)だったものが 4ms になる
+    assert ((fd + 200_000_000) % fd) / 1e6 == pytest.approx(33.17, abs=0.01)
+
+
+def test_other_frame_rates_are_aligned_too():
+    fd = gs.frame_ns("25/1")
+    assert fd == 40_000_000
+    d = gs.aligned_deadline_ns(33, 40, "25/1")
+    assert (fd + 33_000_000 + d) % fd == 4_000_000
+
+
+def test_alignment_can_be_switched_off():
+    b = _bridge(out_mode="burnin", margin="40,30", align_phase=False)
+    assert b.deadline_ns == 30_000_000
+
+
+def test_software_delay_in_frames():
+    assert cal.software_delay_frames(0, 10) == 2
+    assert cal.software_delay_frames(67, 60) == 5            # 未測定(high)
+    assert cal.software_delay_frames(100, 100) == 7
+
+
+def test_calibrate_steps_up_when_the_output_phase_is_off(tmp_path):
+    """位相合わせが効かない段(音声側の遅延の方が長い等)は、乱れが無くても採らない."""
+    logs = []
+    r = FakeRunner(need_comp=0, need_dl=0, comp_slack=200.0,
+                   phase_for=lambda d: 28.0 if d < 40 else 4.0)
+    res = cal.calibrate("x", [], 10, 5, 20, out_path=str(tmp_path / "m.json"),
+                        log=logs.append, runner=r)
+    assert res["deadline_ms"] == 77 and res["output_phase_ms"] == 4.0
+    assert any("位相が 28.0ms" in l for l in logs)

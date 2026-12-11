@@ -179,6 +179,41 @@ CALIBRATION_DEBUG = ("aggregator:5,videoaggregator:5,basesink:5,"
 MARGIN_UNCALIBRATED = "high"
 
 
+# 出力の「位相」[ms]: 各フレームの表示予定時刻が、DeckLink の出力フレームの
+# 区切りから何ms後ろに来るか。GStreamer 1.26 以降の decklinkvideosink は
+#   (1) 表示予定時刻の 30ms 前に目を覚まし
+#   (2) 表示予定時刻をフレームの区切りに **切り捨てて** DeckLink に予約する。
+# 位相が 30ms 近く(29.97fps の1フレームは 33.4ms)あると、切り捨てた先の区切りが
+# 目を覚ました時点ですでに過ぎていて、**全フレームが「遅れ」になる**
+# (実機のログで確認: 位相 33.2ms で毎フレーム Late Frame)。
+# 位相が 26ms 前後だと、目覚めの揺らぎで遅れたり間に合ったりしてカクつく。
+# 位相は「パイプライン全体の遅延 mod 1フレーム」だけで決まるので、遅延の値を
+# 選んで位相を小さく(4ms)そろえる。表示はフレーム単位なので、これで遅延が
+# 増えることはない(切り捨てで同じ区切りに出る)。1.24 以前は切り捨てないので無害。
+OUTPUT_PHASE_MS = 4.0
+
+
+def frame_ns(framerate: str = "30000/1001") -> int:
+    """DeckLink が使う1フレームの長さ[ns](decklinkvideosink と同じ切り捨て計算)."""
+    num, den = (int(x) for x in str(framerate).split("/"))
+    return 1_000_000_000 * den // num
+
+
+def aligned_deadline_ns(comp_ms: float, deadline_ms: float,
+                        framerate: str = "30000/1001",
+                        phase_ms: float = OUTPUT_PHASE_MS) -> int:
+    """出力の処理期限を、位相が phase_ms になる最小の値(≧指定値)に切り上げる[ns].
+
+    パイプラインの遅延 = 入力1フレーム + 合成の待ち時間 + 出力の処理期限
+    (入力の分はちょうど1フレームなので位相に影響しない)。
+    """
+    fd = frame_ns(framerate)
+    c = int(round(comp_ms * 1e6))
+    d = int(round(deadline_ms * 1e6))
+    add = (int(round(phase_ms * 1e6)) - (c + d)) % fd
+    return d + add
+
+
 def _app_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -365,7 +400,7 @@ class GstSubprocessBridge:
                  deinterlace=False, audio_debug=True, audio_timestamp=True,
                  out_mode="fillkey", av_offset_ms=0, audio_only=False,
                  comp_format="auto", margin="auto", drop_monitor=True,
-                 telop_fps=10, debug_file=None, margin_file=None):
+                 telop_fps=10, debug_file=None, margin_file=None, align_phase=True):
         # バーンイン合成時の中間フォーマット(色の通り道)。詳細は
         # _build_cmd_burnin / _resolve_comp_format を参照。
         #   "auto" = AYUV(入力の色を完全に保ち、かつ最も軽い)
@@ -374,6 +409,10 @@ class GstSubprocessBridge:
         self.margin = margin
         self.comp_lat_ms, self.deadline_ms, self.margin_label = resolve_margin(
             margin, margin_file)
+        # 出力の位相をそろえた処理期限[ns](上の OUTPUT_PHASE_MS を参照)
+        self.align_phase = align_phase
+        self.deadline_ns = (aligned_deadline_ns(self.comp_lat_ms, self.deadline_ms, framerate)
+                            if align_phase else int(self.deadline_ms * 1_000_000))
         # バーンインでテロップを送る頻度[枚/秒]。下記 _build_cmd_burnin 参照。
         self.telop_fps = max(1, min(30, int(telop_fps)))
         # 計測用(calibrate): GStreamer の詳しいログをこのファイルに書かせる
@@ -793,9 +832,8 @@ class GstSubprocessBridge:
                     f"framerate={self.framerate},interlace-mode=interleaved")
             comp += ["capssetter", "join=false", f"caps={full}", "!"] + conv
         comp += Q + ["decklinkvideosink", "name=vout", f"device-number={self.out_device}",
-                     f"mode={self.mode}", "video-format=8bit-yuv", "keyer-mode=off"]
-        if deadline_ms != 20:                 # 20ms は GStreamer の既定値
-            comp += [f"processing-deadline={deadline_ms * 1_000_000}"]
+                     f"mode={self.mode}", "video-format=8bit-yuv", "keyer-mode=off",
+                     f"processing-deadline={self.deadline_ns}"]
         return [self.gst, "-e", "-m"] + vin + telop + comp + self._audio_branch_burnin()
 
     def start(self):
@@ -825,8 +863,10 @@ class GstSubprocessBridge:
         self._t_start = time.monotonic()
         self.on_log("gst-launch 起動:\n  " + " ".join(cmd))
         if self.out_mode == "burnin" and not (self.preview or self.audio_only):
+            eff = self.deadline_ns / 1e6
+            adj = f"→位相合わせで {eff:.1f}ms" if abs(eff - self.deadline_ms) > 0.05 else ""
             self.on_log(f"[burnin] 余裕={self.margin_label}"
-                        f"(合成 +{self.comp_lat_ms}ms / 出力 {self.deadline_ms}ms)  "
+                        f"(合成 +{self.comp_lat_ms}ms / 出力 {self.deadline_ms}ms{adj})  "
                         f"テロップ={self._wire.upper()} {self.telop_fps}枚/秒")
         on_air = not (self.preview or self.audio_only)
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -861,7 +901,9 @@ class GstSubprocessBridge:
             return env
         watching = (self.drop_monitor and not self.audio_only and not self.preview)
         if watching and not env.get("GST_DEBUG"):
-            env["GST_DEBUG"] = "decklinkvideosink:5"
+            # Late Frame / Dropped Frame はどの版でも INFO。DEBUG にすると毎フレーム
+            # 3行ずつ出て無駄なので INFO(4)まで。
+            env["GST_DEBUG"] = "decklinkvideosink:4"
             env["GST_DEBUG_NO_COLOR"] = "1"
         return env
 

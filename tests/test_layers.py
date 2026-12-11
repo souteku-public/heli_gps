@@ -838,15 +838,19 @@ def test_burnin_converts_the_input_before_the_compositor():
 
 
 @pytest.mark.parametrize("margin,lat,deadline", [
-    ("low", None, None), ("normal", 33, 40), ("high", 67, 60)])
+    ("low", 0, 20), ("normal", 33, 40), ("high", 67, 60)])
 def test_burnin_margin_sets_latency_and_deadline(margin, lat, deadline):
-    """時間の余裕(--burnin-margin)がパイプラインに反映されること."""
+    """時間の余裕(--burnin-margin)がパイプラインに反映されること.
+
+    出力の処理期限は、出力の位相がそろう値に切り上げて渡す(gst_subprocess 参照)。
+    """
+    from gst_heli.gst_subprocess import aligned_deadline_ns
     cmd = _video_part(_burnin_cmd(margin=margin))
-    if lat is None:
-        assert "latency=" not in cmd and "processing-deadline" not in cmd
-    else:
+    if lat:
         assert f"compositor name=comp background=black latency={lat}000000 " in cmd
-        assert cmd.rstrip().endswith(f"processing-deadline={deadline}000000")
+    else:
+        assert "latency=" not in cmd
+    assert f"processing-deadline={aligned_deadline_ns(lat, deadline)}" in cmd
 
 
 def test_burnin_margin_default_is_auto_and_rejects_unknown():
@@ -1111,8 +1115,8 @@ def test_gst_env_enables_the_sink_log_only_when_outputting(monkeypatch):
     monkeypatch.delenv("GST_DEBUG", raising=False)
     mk = lambda **kw: GstSubprocessBridge(lambda: None, lambda a, n: None,
                                           gst_bin="gst-launch-1.0", **kw)
-    assert mk(out_mode="burnin")._gst_env()["GST_DEBUG"] == "decklinkvideosink:5"
-    assert mk(out_mode="fillkey")._gst_env()["GST_DEBUG"] == "decklinkvideosink:5"
+    assert mk(out_mode="burnin")._gst_env()["GST_DEBUG"] == "decklinkvideosink:4"
+    assert mk(out_mode="fillkey")._gst_env()["GST_DEBUG"] == "decklinkvideosink:4"
     assert "GST_DEBUG" not in mk(audio_only=True)._gst_env()
     assert "GST_DEBUG" not in mk(preview=True, deinterlace=True)._gst_env()
     assert "GST_DEBUG" not in mk(drop_monitor=False)._gst_env()

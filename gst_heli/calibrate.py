@@ -52,7 +52,10 @@ FRAME_MS = 1001 / 30.0                     # 29.97fps の1フレーム[ms]
 MEASURE_MARGIN = (100, 100)                # 測るときの余裕(合成ms, 出力ms)
 MEASURE_MARGIN_WIDE = (200, 200)           # それでも乱れたときにもう一度だけ
 SAFETY_COMP_MS = FRAME_MS / 2              # 合成側に残す安全分
-DEADLINE_LEVELS = (20, 40, 60, 80, 100, 133, 167, 200)   # 出力の処理期限の候補[ms]
+# 出力の処理期限の候補[ms]。送出側が位相合わせで切り上げるので、実際の値は
+# 1フレームずつ違う段になる(表示はフレーム単位なので、それより細かく刻む意味は無い)
+DEADLINE_LEVELS = (10, 44, 77, 111, 144, 177, 211, 244)
+PHASE_OK = (1.0, 20.0)                     # 出力の位相がこの範囲なら良い[ms]
 COMP_MAX_MS = 300
 COMP_FALLBACK_MS = 34                      # 合成の余りを測れなかったときの出発点(1フレーム)
 WARMUP_S = 5.0                             # 立ち上がりの数秒は数えない
@@ -63,7 +66,13 @@ MEASURE_S, SEARCH_S, CONFIRM_S = 180, 120, 300
 # ---------------- ログの読み取り ----------------
 
 _T = r"(\d+):(\d\d):(\d\d)\.(\d{9})"
-_LINE = re.compile(r"^" + _T + r"\s+\d+\s+\S+\s+([A-Z]+)\s+(\S+)\s+\S+?:\d+:(\w+):<([^>]*)>\s?(.*)$")
+# 関数名には C++ の "クラス::関数" もある(DeckLink の完了通知など)
+_LINE = re.compile(r"^" + _T + r"\s+\d+\s+\S+\s+([A-Z]+)\s+(\S+)\s+\S+?:\d+:([\w:~]+):<([^>]*)>\s?(.*)$")
+# GStreamer 1.26 以降の decklinkvideosink: DeckLink に予約したときの記録
+#   Scheduling video frame %p at <予約した区切り> with duration <1フレーム>
+#   sync time <目を覚ました予定(表示予定 − 30ms)> clock time <その時の時計>
+_DL_SCHED = re.compile(r"Scheduling video frame \S+ at " + _T + r" with duration " + _T
+                       + r" sync time " + _T + r" clock time " + _T)
 _AGG_WAIT = re.compile(r"possibly waiting for clock to reach " + _T + r" \(base " + _T
                        + r" start " + _T + r" latency " + _T + r" current " + _T + r"\)")
 _AGG_RET = re.compile(r"^clock returned (\d+) \(jitter: ([-+])" + _T + r"\)")
@@ -91,8 +100,16 @@ class Stats:
     seconds: float = 0.0
     slip_times: list = field(default_factory=list)     # 乱れた時刻[秒](周期の判定用)
     frames: int = 0             # 出力に届いたフレーム数(測定区間)
+    phases_ms: list = field(default_factory=list)       # 出力の位相(1.26以降のみ)
     allpads: int = 0            # 合成が待たずに済んだ回数(入力が先に来ていた)
     counts: dict = field(default_factory=dict)          # (分類, 要素) → 行数(診断用)
+
+    def phase(self):
+        """出力の位相[ms](表示予定時刻が、予約した区切りの何ms後ろか)。不明なら None."""
+        if not self.phases_ms:
+            return None
+        v = sorted(self.phases_ms)
+        return v[len(v) // 2]
 
     @property
     def comp_coverage(self) -> float:
@@ -192,7 +209,17 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
                     events.append((t, "sink_too_late", None))
                 continue
             if cat == "decklinkvideosink":
-                if "Late Frame" in msg:
+                d = _DL_SCHED.search(msg) if msg.startswith("Scheduling video frame") else None
+                if d:
+                    g = d.groups()
+                    sched, sync, now = _ns(*g[0:4]), _ns(*g[8:12]), _ns(*g[12:16])
+                    if t_start is None:
+                        t_start = t
+                    # 余り = 予約した区切り − 予約した時刻(マイナス = 区切りを過ぎてから予約)
+                    # 位相 = 表示予定(sync + 30ms) − 予約した区切り
+                    events.append((t, "dl_sched", ((sched - now) / 1e6,
+                                                   (sync + 30_000_000 - sched) / 1e6)))
+                elif "Late Frame" in msg:
                     events.append((t, "dl_late", None))
                 elif "Dropped Frame" in msg:
                     events.append((t, "dl_dropped", None))
@@ -221,6 +248,11 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
             if val < 0:                      # 表示の時刻を過ぎてから出力に届いた
                 st.sink_late += 1
                 st.slip_times.append(rel)
+        elif kind == "dl_sched":
+            slack, phase = val
+            st.sink_slack_ms.append(slack)
+            st.phases_ms.append(phase)
+            st.frames += 1
         elif kind == "allpads":
             st.allpads += 1
         else:
@@ -239,6 +271,12 @@ def recommend_comp(st: Stats, comp_ms: float) -> int:
         raise ValueError("計測ログに合成の記録がありません(GStreamer の版が違う可能性)")
     cut = max(0.0, min(mc - SAFETY_COMP_MS, comp_ms))
     return int(math.ceil(comp_ms - cut))
+
+
+def phase_ok(st: Stats) -> bool:
+    """出力の位相がそろっているか(分からない古い GStreamer では True)."""
+    ph = st.phase()
+    return ph is None or PHASE_OK[0] <= ph <= PHASE_OK[1]
 
 
 def next_deadline(ms: int):
@@ -283,6 +321,8 @@ def quick_check(path: str, max_bytes: int = 40_000_000) -> dict:
                     out["agg_wait"] += 1
                 elif cat == "basesink" and obj == "vout" and msg.startswith("clock returned"):
                     out["sink"] += 1
+                elif cat == "decklinkvideosink" and msg.startswith("Scheduling video frame"):
+                    out["sink"] += 1
     except OSError:
         pass
     return out
@@ -293,7 +333,8 @@ def write_report(path: str, log_path: str | None, st: "Stats | None", tail: list
     """うまく測れなかったときに、送ってもらう小さな報告ファイルを書く."""
     lines = [f"calibrate_burnin 報告  {_dt.datetime.now():%Y-%m-%d %H:%M}", note, ""]
     try:
-        v = subprocess.run(["gst-launch-1.0", "--version"], capture_output=True,
+        from .gst_subprocess import find_gst_launch
+        v = subprocess.run([find_gst_launch(None), "--version"], capture_output=True,
                            text=True, timeout=10).stdout.strip()
         lines += ["[GStreamer]", v, ""]
     except Exception as e:
@@ -414,9 +455,11 @@ def _run_once(app: str, passthrough: list, comp_ms: int, deadline_ms: int,
                      f"ログ {st.lines} 行を読みましたが、出力に届いたフレームの記録が"
                      "ありませんでした", [])
     st.log_path = path
+    ph = st.phase()
     log(f"    入力の余り 最小 {_fmt(st.min_comp())}"
-        f"(測れたフレーム {st.comp_coverage * 100:.0f}%)/ 乱れ: {st.describe_slips()}"
-        f"  ({st.seconds:.0f}秒・{st.frames}フレーム)")
+        f"(測れたフレーム {st.comp_coverage * 100:.0f}%)"
+        + (f" / 出力の位相 {ph:.1f}ms" if ph is not None else "")
+        + f" / 乱れ: {st.describe_slips()}  ({st.seconds:.0f}秒・{st.frames}フレーム)")
     if os.environ.get("HELI_CALIB_KEEP_LOG") != "1":
         try:
             os.remove(path)                   # ログは大きいので消す
@@ -439,6 +482,23 @@ def _fail_report(log_path, st, tail, log, title, detail, unparsed) -> None:
     for t in tail[-6:]:
         log("    " + t)
     raise RuntimeError(f"{title}{where}")
+
+
+def software_delay_frames(comp_ms: float, deadline_ms: float) -> int:
+    """入力のフレームが出力に出るまでの、ソフト内の遅れ[フレーム](位相合わせ後).
+
+    遅延 = 入力1フレーム + 合成の待ち時間 + 出力の処理期限(位相合わせ後)。
+    出力はフレームの区切りに切り捨てて予約されるので、位相分を引いて数える。
+    """
+    from .gst_subprocess import OUTPUT_PHASE_MS, aligned_deadline_ns, frame_ns
+    fd = frame_ns()
+    total = fd + comp_ms * 1e6 + aligned_deadline_ns(comp_ms, deadline_ms)
+    return int(round((total - OUTPUT_PHASE_MS * 1e6) / fd))
+
+
+def _aligned_ms(comp: int, dl: int) -> float:
+    from .gst_subprocess import aligned_deadline_ns
+    return aligned_deadline_ns(comp, dl) / 1e6
 
 
 def _fmt(v) -> str:
@@ -501,7 +561,10 @@ def calibrate(app: str, passthrough: list, measure_s: float = MEASURE_S,
                 _report_unfixable(vst, log)
                 return None
             continue
-        if not vst.slips:
+        if not vst.slips and not phase_ok(vst):
+            # 位相合わせが効いていない(音声側の遅延の方が長いなど)。1段上げる
+            log(f"  出力の位相が {vst.phase():.1f}ms でそろっていません。1段上げます")
+        elif not vst.slips:
             log(f"  → 出力 {dl}ms で乱れ 0")
             break
         nd = next_deadline(dl)
@@ -518,7 +581,7 @@ def calibrate(app: str, passthrough: list, measure_s: float = MEASURE_S,
     dl = safe
     for attempt in range(MAX_RETRIES + 1):
         cst = run(comp, dl, confirm_s, f"confirm{attempt}")
-        if not cst.slips:
+        if not cst.slips and phase_ok(cst):
             break
         if cst.input_drops:
             comp += int(math.ceil(FRAME_MS))
@@ -538,6 +601,8 @@ def calibrate(app: str, passthrough: list, measure_s: float = MEASURE_S,
         "min_comp_slack_ms": (round(st.min_comp(), 1)
                               if st.min_comp() is not None else None),
         "comp_measured": st.comp_coverage >= 0.5,
+        "output_phase_ms": (round(cst.phase(), 1) if cst.phase() is not None else None),
+        "deadline_aligned_ms": round(_aligned_ms(comp, dl), 1),
         "confirm_min_comp_slack_ms": (round(cst.min_comp(), 1)
                                       if cst.min_comp() is not None else None),
         "app": app,
@@ -550,12 +615,14 @@ def calibrate(app: str, passthrough: list, measure_s: float = MEASURE_S,
     log("")
     log("[4/4] 結果")
     log(f"  余裕: 合成 {comp}ms / 出力 {dl}ms  を保存しました → {out_path}")
-    diff = (hc + hd) - (comp + dl)
-    if diff > 0:
-        log(f"  未測定のとき(high)より 約 {diff}ms({diff / FRAME_MS:.1f}フレーム)遅延が減ります。")
-    elif diff < 0:
-        log(f"  このPCでは high より 約 {-diff}ms 多く余裕が要ります"
+    mine, high = software_delay_frames(comp, dl), software_delay_frames(hc, hd)
+    log(f"  ソフト内の遅れ: {mine} フレーム(未測定のとき {high} フレーム)")
+    if mine < high:
+        log(f"  未測定のときより {high - mine} フレーム遅延が減ります。")
+    elif mine > high:
+        log(f"  このPCでは未測定のときより {mine - high} フレーム多く要ります"
             "(未測定のままだとカクつきます)。")
+    log("  ※ 実際のSDI入力→出力の遅れは、これに入出力機器の分が加わります。")
     log(f"  確認の {confirm_s:.0f} 秒間、乱れたフレームは 0 でした。")
     log("  起動バッチの MARGIN が auto(既定)なら、次の起動からこの値を使います。")
     log("  ※ PC・入出力機器・映像の形式・常駐ソフトを変えたら、測り直してください。")
