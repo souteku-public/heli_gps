@@ -269,7 +269,8 @@ class FakeRunner:
 
     def __call__(self, app, passthrough, c, d, secs, workdir, tag, log=print):
         self.calls.append((tag, c, d, secs))
-        st = cal.Stats(comp_slack_ms=[self.comp_slack - (100 - c)])
+        st = cal.Stats(comp_slack_ms=[] if self.comp_slack is None
+                       else [self.comp_slack - (100 - c)], frames=1)
         if c < self.need_comp:
             st.input_drops = 1
         if d < self.need_dl:
@@ -346,8 +347,9 @@ def test_debug_file_switches_on_the_measurement_log(tmp_path):
 # ---------------- 送出アプリを実際に動かして止める ----------------
 
 @pytest.mark.skipif(os.name == "nt", reason="代役の gst-launch は POSIX 用")
-def test_tool_drives_the_real_app_and_reads_its_log(tmp_path):
+def test_tool_drives_the_real_app_and_reads_its_log(tmp_path, monkeypatch):
     """本物の送出アプリを、代役の gst-launch で決めた秒数だけ動かして止める."""
+    monkeypatch.setattr(gs, "_app_dir", lambda: str(tmp_path))
     fake = tmp_path / "gst-launch-1.0"
     fake.write_text(f"#!{sys.executable}\n" + r'''
 import os, time
@@ -361,6 +363,8 @@ with open(path, "w") as f:
         C = X - 120_000_000
         f.write(f"{ts(t)}   1 0x1 DEBUG             aggregator gstaggregator.c:907:gst_aggregator_wait_and_check:<comp> possibly waiting for clock to reach {ts(X)} (base {ts(1_000_000_000)} start {ts(k*33_366_666)} latency 0:00:00.166733332 current {ts(C)})\n")
         f.write(f"{ts(t + 30_000_000)}   1 0x1 DEBUG             aggregator gstaggregator.c:928:gst_aggregator_wait_and_check:<comp> clock returned 2 (jitter: -0:00:00.120000000)\n")
+        f.write(f"{ts(t + 40_000_000)}   1 0x1 DEBUG               basesink gstbasesink.c:2795:gst_base_sink_do_sync:<vout> clock returned 0, jitter -0:00:00.030000000\n")
+    f.flush()
 while True:
     time.sleep(0.2)
 ''', encoding="utf-8")
@@ -372,3 +376,89 @@ while True:
     assert st.min_comp() == pytest.approx(90.0, abs=0.1)
     assert st.slips == 0, "起動直後の qos は数えない"
     assert not (tmp_path / "t.log").exists(), "大きなログは消す"
+
+
+# ---------------- 実機で出た問題への対処 ----------------
+
+def test_parse_log_accepts_a_clock_that_starts_at_zero(tmp_path):
+    """DeckLink の時計は 0 から始まりうる(base 0)。それでも読めること.
+
+    以前は base 0 の行を「再生開始前」として捨てていたため、実機で
+    「計測ログに合成の記録がありません」になった。
+    """
+    p = tmp_path / "z.log"
+    out = []
+    fd = 1001 / 30000
+    for k in range(600):
+        t = 0.2 + k * fd
+        target, current = 0.25 + k * fd, 0.25 + k * fd - 0.12
+        out.append(_agg(t, target, current, base=0.0, start=k * fd))
+        out.append(_ret(t + 0.04))                     # 締め切りの 80ms 前に起きた
+        out.append(_line(t + 0.05, "basesink", "vout", f"clock returned 0, jitter -{_ts(0.03)}"))
+    p.write_text("".join(out), encoding="utf-8")
+    st = cal.parse_log(str(p))
+    assert st.min_comp() == pytest.approx(80.0, abs=0.5)
+    assert st.comp_coverage > 0.95
+
+
+def test_compositor_that_never_waits_falls_back_to_trying(tmp_path):
+    """合成がほとんど入力を待たない(入力が常に先に来ている)ときは、小さい値から試す."""
+    logs = []
+    r = FakeRunner(need_comp=20, need_dl=40, comp_slack=None)
+    res = cal.calibrate("x", [], 10, 5, 20, out_path=str(tmp_path / "m.json"),
+                        log=logs.append, runner=r)
+    assert res["comp_ms"] == cal.COMP_FALLBACK_MS and res["comp_measured"] is False
+    assert any("ほとんど入力を待っていません" in l for l in logs)
+    r = FakeRunner(need_comp=70, need_dl=20, comp_slack=None)
+    res = cal.calibrate("x", [], 10, 5, 20, out_path=str(tmp_path / "m2.json"),
+                        log=lambda s: None, runner=r)
+    assert res["comp_ms"] >= 70, "入力を捨てたら増やす"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="代役の gst-launch は POSIX 用")
+def test_unusable_log_stops_early_and_leaves_a_report(tmp_path, monkeypatch):
+    """30秒(短い測定ならその6割)たっても使える記録が無ければ止め、報告ファイルを残す."""
+    monkeypatch.setattr(gs, "_app_dir", lambda: str(tmp_path))
+    fake = tmp_path / "gst-launch-1.0"
+    fake.write_text(f"#!{sys.executable}\n" + r'''
+import os, time
+with open(os.environ["GST_DEBUG_FILE"], "w") as f:
+    for k in range(50):
+        f.write(f"something unexpected {k}\n")
+while True:
+    time.sleep(0.2)
+''', encoding="utf-8")
+    fake.chmod(0o755)
+    logs = []
+    t0 = __import__("time").monotonic()
+    with pytest.raises(RuntimeError) as e:
+        cal._run_once("gst_heli.app", ["--gst-bin", str(fake), "--audio-port", "0",
+                                       "--video-port", "0"],
+                      50, 40, 20, str(tmp_path), "t", log=logs.append)
+    assert __import__("time").monotonic() - t0 < 30, "最後まで待たずに止める"
+    report = tmp_path / "calibrate_report.txt"
+    assert report.exists() and "calibrate_report.txt" in str(e.value)
+    text = report.read_text(encoding="utf-8")
+    assert "something unexpected" in text and "[送出アプリの最後の出力]" in text
+    assert any("読めなかった行の例" in l for l in logs)
+
+
+def test_report_file_is_not_tracked():
+    assert "calibrate_report.txt" in (ROOT / ".gitignore").read_text(encoding="utf-8")
+
+
+def test_frames_reaching_the_output_after_their_time_count_as_slips(tmp_path):
+    """出力に届いたのが表示時刻を過ぎていたら(jitter が +)、捨てられなくても乱れ.
+
+    DeckLink は予約時刻を過ぎたフレームを遅れて出す(＝画が1コマずれる)。
+    """
+    p = tmp_path / "l.log"
+    _synthetic_log(p, [0.08] * 600)
+    text = p.read_text(encoding="utf-8")
+    late = ("0:00:12.000000000   42 0x55 DEBUG               basesink gstbasesink.c:2795:"
+            "gst_base_sink_do_sync:<vout> clock returned 1, jitter +0:00:00.004000000\n")
+    p.write_text(text + late, encoding="utf-8")
+    st = cal.parse_log(str(p))
+    assert st.sink_late == 1 and st.slips == 1
+    assert "出力の締め切りを過ぎて到着 1" in st.describe_slips()
+    assert st.min_sink() == pytest.approx(-4.0)

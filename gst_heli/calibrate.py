@@ -54,6 +54,7 @@ MEASURE_MARGIN_WIDE = (200, 200)           # それでも乱れたときにも�
 SAFETY_COMP_MS = FRAME_MS / 2              # 合成側に残す安全分
 DEADLINE_LEVELS = (20, 40, 60, 80, 100, 133, 167, 200)   # 出力の処理期限の候補[ms]
 COMP_MAX_MS = 300
+COMP_FALLBACK_MS = 34                      # 合成の余りを測れなかったときの出発点(1フレーム)
 WARMUP_S = 5.0                             # 立ち上がりの数秒は数えない
 COOLDOWN_S = 2.0                           # 止める直前の数秒も数えない
 MAX_RETRIES = 3
@@ -81,6 +82,7 @@ class Stats:
     input_drops: int = 0        # 合成が待ちきれずに捨てた入力フレーム
     comp_timeouts: int = 0      # 合成が締め切りまで待った回数(参考)
     sink_too_late: int = 0      # 出力の締め切りに遅れて捨てたフレーム
+    sink_late: int = 0          # 出力の締め切りを過ぎて届いた(捨てずに遅れて出した)フレーム
     dl_late: int = 0            # DeckLink: 予約時刻に遅れて出た
     dl_dropped: int = 0         # DeckLink: 出せずに捨てた
     src_dropped: int = 0        # DeckLink 入力: 取りこぼし
@@ -88,10 +90,18 @@ class Stats:
     lines: int = 0
     seconds: float = 0.0
     slip_times: list = field(default_factory=list)     # 乱れた時刻[秒](周期の判定用)
+    frames: int = 0             # 出力に届いたフレーム数(測定区間)
+    allpads: int = 0            # 合成が待たずに済んだ回数(入力が先に来ていた)
+    counts: dict = field(default_factory=dict)          # (分類, 要素) → 行数(診断用)
+
+    @property
+    def comp_coverage(self) -> float:
+        """合成側の余りを測れたフレームの割合."""
+        return len(self.comp_slack_ms) / self.frames if self.frames else 0.0
 
     @property
     def slips(self) -> int:
-        return (self.input_drops + self.sink_too_late + self.dl_late
+        return (self.input_drops + self.sink_too_late + self.sink_late + self.dl_late
                 + self.dl_dropped + self.src_dropped + self.reported)
 
     def min_comp(self):
@@ -104,6 +114,7 @@ class Stats:
         parts = []
         for n, label in ((self.input_drops, "合成で捨てた入力"),
                          (self.sink_too_late, "出力の締め切り遅れで破棄"),
+                         (self.sink_late, "出力の締め切りを過ぎて到着"),
                          (self.dl_late, "DeckLink 出力の遅れ"),
                          (self.dl_dropped, "DeckLink 出力の欠落"),
                          (self.src_dropped, "DeckLink 入力の取りこぼし"),
@@ -126,6 +137,7 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
     t_start = None
     t_last = 0
     lines = 0
+    counts: dict = {}
     sink_pad0 = f"{comp}:sink_0"
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -136,19 +148,26 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
             t = _ns(*m.group(1, 2, 3, 4))
             cat, func, obj, msg = m.group(6, 7, 8, 9)
             t_last = max(t_last, t)
+            key = (cat, obj)
+            counts[key] = counts.get(key, 0) + 1
 
             if cat == "aggregator" and obj == comp:
                 if func == "gst_aggregator_wait_and_check":
                     w = _AGG_WAIT.search(msg)
                     if w:
                         g = w.groups()
-                        target, base, current = _ns(*g[0:4]), _ns(*g[4:8]), _ns(*g[16:20])
-                        if base == 0:          # 再生開始前
-                            pending = None
-                            continue
+                        # base(基準時刻)は 0 のこともある(DeckLink の時計は
+                        # 0 から始まりうる)。締め切りと現在時刻は同じ時計なので
+                        # そのまま使える。再生開始前の行は立ち上がりで除かれる。
+                        target, current = _ns(*g[0:4]), _ns(*g[16:20])
                         if t_start is None:
                             t_start = t
                         pending = (target, current, t)
+                        continue
+                    if "all pads have data" in msg:
+                        events.append((t, "allpads", None))
+                        if t_start is None:
+                            t_start = t
                         continue
                     r = _AGG_RET.match(msg)
                     if r and pending is not None:
@@ -165,6 +184,8 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
             if cat == "basesink" and obj == sink:
                 r = _SINK_RET.match(msg)
                 if r:
+                    if t_start is None:
+                        t_start = t
                     j = _ns(*r.group(3, 4, 5, 6)) / 1e6
                     events.append((t, "sink", j if r.group(2) == "-" else -j))
                 elif "buffer is too late" in msg:
@@ -179,7 +200,7 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
             if cat == "decklinkvideosrc" and re.search(r"[Dd]ropped \d+", msg):
                 events.append((t, "src_dropped", None))
 
-    st = Stats(lines=lines)
+    st = Stats(lines=lines, counts=counts)
     if t_start is None:
         return st
     lo = t_start + warmup_s * 1e9
@@ -196,6 +217,12 @@ def parse_log(path: str, sink: str = "vout", comp: str = "comp",
             st.comp_timeouts += timed_out
         elif kind == "sink":
             st.sink_slack_ms.append(val)
+            st.frames += 1
+            if val < 0:                      # 表示の時刻を過ぎてから出力に届いた
+                st.sink_late += 1
+                st.slip_times.append(rel)
+        elif kind == "allpads":
+            st.allpads += 1
         else:
             setattr(st, kind, getattr(st, kind) + 1)
             st.slip_times.append(rel)
@@ -232,6 +259,83 @@ def periodic(times: list, tol: float = 0.15):
     return None
 
 
+# ---------------- 診断 ----------------
+
+def quick_check(path: str, max_bytes: int = 40_000_000) -> dict:
+    """書きかけの計測ログをざっと見て、使える記録があるかを返す(早めの見切り用)."""
+    out = {"lines": 0, "parsed": 0, "agg_wait": 0, "sink": 0, "unparsed_sample": []}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            read = 0
+            for line in f:
+                read += len(line)
+                if read > max_bytes:
+                    break
+                out["lines"] += 1
+                m = _LINE.match(line)
+                if not m:
+                    if len(out["unparsed_sample"]) < 5 and line.strip():
+                        out["unparsed_sample"].append(line.rstrip()[:200])
+                    continue
+                out["parsed"] += 1
+                cat, obj, msg = m.group(6), m.group(8), m.group(9)
+                if cat == "aggregator" and "possibly waiting" in msg:
+                    out["agg_wait"] += 1
+                elif cat == "basesink" and obj == "vout" and msg.startswith("clock returned"):
+                    out["sink"] += 1
+    except OSError:
+        pass
+    return out
+
+
+def write_report(path: str, log_path: str | None, st: "Stats | None", tail: list,
+                 note: str) -> None:
+    """うまく測れなかったときに、送ってもらう小さな報告ファイルを書く."""
+    lines = [f"calibrate_burnin 報告  {_dt.datetime.now():%Y-%m-%d %H:%M}", note, ""]
+    try:
+        v = subprocess.run(["gst-launch-1.0", "--version"], capture_output=True,
+                           text=True, timeout=10).stdout.strip()
+        lines += ["[GStreamer]", v, ""]
+    except Exception as e:
+        lines += [f"[GStreamer] 版を取得できません: {e}", ""]
+    if st is not None:
+        lines += ["[集計]", f"行数 {st.lines} / フレーム {st.frames} / 合成の記録 "
+                  f"{len(st.comp_slack_ms)} / 合成が待たずに済んだ {st.allpads} / "
+                  f"乱れ {st.describe_slips()}", ""]
+        lines += ["[分類・要素ごとの行数(上位30)]"]
+        for (cat, obj), n in sorted(st.counts.items(), key=lambda kv: -kv[1])[:30]:
+            lines.append(f"  {n:8d}  {cat}  <{obj}>")
+        lines.append("")
+    if log_path and os.path.exists(log_path):
+        want = {"aggregator": 25, "videoaggregator": 10, "basesink": 15,
+                "decklinkvideosink": 10, "decklinkvideosrc": 10}
+        got = {k: [] for k in want}
+        other = []
+        size = os.path.getsize(log_path)
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            # 立ち上がりを過ぎたあたり(ファイルの中ほど)から採る
+            f.seek(size // 2)
+            f.readline()
+            for line in f:
+                m = _LINE.match(line)
+                if not m:
+                    if len(other) < 10 and line.strip():
+                        other.append(line.rstrip()[:300])
+                    continue
+                cat = m.group(6)
+                if cat in got and len(got[cat]) < want[cat]:
+                    got[cat].append(line.rstrip()[:300])
+                if all(len(got[k]) >= want[k] for k in want) and len(other) >= 10:
+                    break
+        lines += [f"[計測ログ {size / 1e6:.1f}MB の中ほどから抜粋]"]
+        for k, v in got.items():
+            lines += [f"-- {k} ({len(v)}行)"] + v
+        lines += ["-- 読み取れなかった行", *other, ""]
+    lines += ["[送出アプリの最後の出力]", *tail[-30:]]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 # ---------------- 実行 ----------------
 
 def _run_once(app: str, passthrough: list, comp_ms: int, deadline_ms: int,
@@ -262,11 +366,26 @@ def _run_once(app: str, passthrough: list, comp_ms: int, deadline_ms: int,
     th.start()
     t0 = time.monotonic()
     shown = 0
+    checked = False
     while p.poll() is None:
         el = time.monotonic() - t0
         if el > seconds + 90:                 # 止まらないときの保険
             p.kill()
             break
+        if not checked and el >= min(30.0, seconds * 0.6):
+            # 30秒たったところで、使える記録が出ているかを確かめる。
+            # 出ていなければ最後まで待たずに止めて、理由を調べる。
+            checked = True
+            qc = quick_check(path)
+            if qc["sink"] == 0:
+                p.kill()
+                p.wait()
+                th.join(timeout=5)
+                _fail_report(path, None, tail, log,
+                             "30秒たっても出力の記録がありません",
+                             f"ログ {qc['lines']} 行のうち読めた行 {qc['parsed']}、"
+                             f"合成の記録 {qc['agg_wait']}、出力の記録 {qc['sink']}",
+                             qc["unparsed_sample"])
         if el >= shown + 30 and el < seconds:
             shown = int(el // 30) * 30
             log(f"    … {shown} / {seconds:.0f} 秒")
@@ -285,22 +404,41 @@ def _run_once(app: str, passthrough: list, comp_ms: int, deadline_ms: int,
         try:
             d = json.loads(summary[len("[drop-summary] "):])
             # 起動直後を除いた件数。ログ側で数えたものと重ならない分だけ足す
-            logged = st.dl_late + st.dl_dropped + st.sink_too_late + st.src_dropped
+            logged = (st.dl_late + st.dl_dropped + st.sink_too_late + st.sink_late
+                      + st.src_dropped)
             st.reported = max(0, int(d.get("events", 0)) - logged)
         except (ValueError, TypeError):
             pass
-    if st.min_comp() is None:
-        for t in tail[-8:]:
-            log("    " + t)
-        raise RuntimeError("計測ログに合成の記録がありません(入力映像が来ていない、"
-                           "または GStreamer の版が想定と違う可能性があります)")
-    log(f"    入力の余り 最小 {_fmt(st.min_comp())} / 乱れ: {st.describe_slips()}"
-        f"  ({st.seconds:.0f}秒ぶん)")
-    try:
-        os.remove(path)                       # ログは大きいので消す
-    except OSError:
-        pass
+    if st.frames == 0:
+        _fail_report(path, st, tail, log, "出力の記録がありません",
+                     f"ログ {st.lines} 行を読みましたが、出力に届いたフレームの記録が"
+                     "ありませんでした", [])
+    st.log_path = path
+    log(f"    入力の余り 最小 {_fmt(st.min_comp())}"
+        f"(測れたフレーム {st.comp_coverage * 100:.0f}%)/ 乱れ: {st.describe_slips()}"
+        f"  ({st.seconds:.0f}秒・{st.frames}フレーム)")
+    if os.environ.get("HELI_CALIB_KEEP_LOG") != "1":
+        try:
+            os.remove(path)                   # ログは大きいので消す
+        except OSError:
+            pass
     return st
+
+
+def _fail_report(log_path, st, tail, log, title, detail, unparsed) -> None:
+    from .gst_subprocess import _app_dir
+    report = os.path.join(_app_dir(), "calibrate_report.txt")
+    try:
+        write_report(report, log_path, st, tail, f"{title}: {detail}")
+        where = f"\n    詳しい記録を保存しました → {report}\n    このファイルを送ってください。"
+    except OSError as e:
+        where = f"(報告ファイルを書けませんでした: {e})"
+    log(f"  [NG] {title}。{detail}")
+    for u in unparsed[:3]:
+        log("    読めなかった行の例: " + u)
+    for t in tail[-6:]:
+        log("    " + t)
+    raise RuntimeError(f"{title}{where}")
 
 
 def _fmt(v) -> str:
@@ -339,9 +477,17 @@ def calibrate(app: str, passthrough: list, measure_s: float = MEASURE_S,
         if st.slips:
             _report_unfixable(st, log)
             return None
-    comp = recommend_comp(st, c0)
-    log(f"  → 合成の待ち時間: {comp}ms(入力はいちばん遅いときで締め切りの "
-        f"{st.min_comp():.0f}ms 前に届いていました)")
+    if st.comp_coverage >= 0.5:
+        comp = recommend_comp(st, c0)
+        log(f"  → 合成の待ち時間: {comp}ms(入力はいちばん遅いときで締め切りの "
+            f"{st.min_comp():.0f}ms 前に届いていました)")
+    else:
+        # 合成がほとんど待っていない = 入力がいつも先に届いていて、合成は出力側の
+        # 都合で動いている。ログから余りを計算できないので、小さい値から試して
+        # 「合成で入力を捨てた」が出たら増やす(下の探索で自動的にそうなる)。
+        comp = COMP_FALLBACK_MS
+        log(f"  合成はほとんど入力を待っていませんでした(測れたフレーム "
+            f"{st.comp_coverage * 100:.0f}%)。合成の待ち時間は {comp}ms から試して確かめます")
 
     log("")
     log("[2/4] 出力の処理期限を、小さい方から試します")
@@ -389,7 +535,9 @@ def calibrate(app: str, passthrough: list, measure_s: float = MEASURE_S,
         "comp_ms": comp, "deadline_ms": dl,
         "measured_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "measure_seconds": measure_s, "confirm_seconds": confirm_s,
-        "min_comp_slack_ms": round(st.min_comp(), 1),
+        "min_comp_slack_ms": (round(st.min_comp(), 1)
+                              if st.min_comp() is not None else None),
+        "comp_measured": st.comp_coverage >= 0.5,
         "confirm_min_comp_slack_ms": (round(cst.min_comp(), 1)
                                       if cst.min_comp() is not None else None),
         "app": app,
