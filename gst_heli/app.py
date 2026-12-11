@@ -380,7 +380,9 @@ def run(args, **engine_kw):
             deinterlace=args.deinterlace,
             out_mode=args.output_mode, av_offset_ms=args.av_offset_ms,
             comp_format=getattr(args, "comp_format", "auto"),
-            margin=getattr(args, "margin", "normal"),
+            margin=getattr(args, "margin", "auto"),
+            telop_fps=getattr(args, "telop_fps", 10),
+            debug_file=getattr(args, "gst_debug_file", None),
             drop_monitor=not getattr(args, "no_drop_monitor", False),
             audio_only=getattr(args, "audio_only", False))
         try:
@@ -403,12 +405,20 @@ def run(args, **engine_kw):
             _audio_only_banner(args)
             threading.Thread(target=_audio_only_report, args=(decoder,),
                              daemon=True).start()
+        run_s = float(getattr(args, "run_seconds", 0) or 0)
+        if run_s > 0:
+            # calibrate 用: 決めた時間だけ動かして止め、乱れの合計を1行で出す
+            threading.Timer(run_s, bridge.stop).start()
         try:
             bridge.wait()
         except KeyboardInterrupt:
             pass
         finally:
             bridge.stop()
+        if run_s > 0:
+            import json as _json
+            print("[drop-summary] " + _json.dumps(bridge.drop_summary(),
+                                                  ensure_ascii=False), flush=True)
     else:
         # PyGObject(gi)方式
         from .gst_io import DecklinkFillKeyOut, DecklinkAudioIn, main_loop
@@ -554,10 +564,17 @@ def build_parser():
                     help="burnin合成時の中間フォーマット。既定のautoは入力の色を"
                          "そのまま通す形式(A422、無ければAYUV)を自動で選ぶ。"
                          "空文字にすると指定なし=GStreamer任せ(色が変わります)")
-    ap.add_argument("--burnin-margin", dest="margin", default="normal", choices=["low", "normal", "high"],
-                    help="burnin時の時間の余裕。low=従来(遅延最小・カクつきやすい) / "
-                         "normal=既定(+約53ms) / high=さらに+約53ms。"
-                         "映像と音声が同じだけ遅れるのでリップシンクは変わらない")
+    ap.add_argument("--burnin-margin", dest="margin", default="auto",
+                    help="burnin時の時間の余裕。auto=calibrate_burnin.bat でこのPCで"
+                         "測った値(未測定なら high)/ low / normal / high / "
+                         "\"合成ms,出力ms\"。映像と音声が同じだけ遅れるので"
+                         "リップシンクは変わらない")
+    ap.add_argument("--telop-fps", type=int, default=10,
+                    help="burnin時にテロップを送る頻度[枚/秒](既定10)")
+    ap.add_argument("--run-seconds", type=float, default=0,
+                    help=argparse.SUPPRESS)          # calibrate 用: N秒で止める
+    ap.add_argument("--gst-debug-file", default=None,
+                    help=argparse.SUPPRESS)          # calibrate 用: 計測ログの書き先
     ap.add_argument("--no-drop-monitor", action="store_true",
                     help="出力が間に合わなかったフレームの集計表示([late]行)を止める")
     ap.add_argument("--in-device", type=int, default=0)

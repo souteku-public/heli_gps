@@ -39,16 +39,16 @@ rem   Change this only if asked to - an empty value lets GStreamer decide,
 rem   which goes via RGB and clips white (235) and shifts colour.
 set "COMPFORMAT=auto"
 rem MARGIN = time allowance for the burn-in output (stutter vs delay).
-rem   normal (default) the software reserves about 140 ms for processing.
-rem          The real SDI in-to-out delay is longer (board delay is added
-rem          and it is rounded up to whole frames) - measure it on site.
-rem   high   use this if the sender window keeps printing lines that
-rem          start with "[late]" (frames that missed their output slot).
-rem          Adds about 53 ms more delay.
-rem   low    the old behaviour: least delay (about 87 ms reserved) but stutters
-rem          as soon as the PC is a little busy.
+rem   auto   (default) use the value measured on THIS PC by
+rem          calibrate_burnin.bat (saved in burnin_margin.json): the least
+rem          delay that showed no stutter. Not measured yet = same as high.
+rem          Run calibrate_burnin.bat once per PC (about 15 minutes).
+rem   high / normal / low   fixed values (more to less delay).
+rem   "comp,out" in ms, e.g. "40,40", to set it by hand.
 rem   Video and audio are delayed by the same amount - lip sync is kept.
-set "MARGIN=normal"
+rem   The real SDI in-to-out delay is longer than these numbers (board
+rem   delay is added, rounded up to whole frames) - measure it on site.
+set "MARGIN=auto"
 rem EXTRA: optional flags.
 rem   By default the input stays 1080i - the picture is NOT touched.
 rem   The super is marked interlaced so both compositor inputs match.

@@ -14,3 +14,6 @@ ui_settings_cosmic.json
 !places_sample.csv
 places.csv
 ui_settings_landmark.json
+
+# バーンインの余裕(calibrate_burnin.bat がPCごとに測って保存)。更新で上書きしない
+burnin_margin.json

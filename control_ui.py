@@ -259,6 +259,7 @@ class ControlUI(PlacePanelMixin):
         if isinstance(saved.get("shot"), dict):
             self.S.update({k: v for k, v in saved["shot"].items() if k in self.S})
         self._shot_text = ""
+        self._shot_pos = None             # 地図用: (緯度, 経度, 誤差m, 放送に使っているか)
         if self.P.get("places"):
             self._init_places(saved)
         self.cur = "addr"                 # 配置の矢印キー操作の対象
@@ -1453,6 +1454,19 @@ class ControlUI(PlacePanelMixin):
             self.map_win = MapWindow(self.root, self._palette)
         except Exception:
             self.map_win = None
+            return
+        if self.P.get("shot"):
+            # 4ch版: 開いた時点で分かっている撮影地点・選んだ場所も描く
+            try:
+                if self._shot_pos is None:
+                    self.map_win.update_shot(None, None)
+                else:
+                    la, lo, e, used = self._shot_pos
+                    self.map_win.update_shot(la, lo, e, self.super_text if used else "", used)
+            except Exception:
+                pass
+            if self.P.get("places"):
+                self._map_place()
 
     # ---------- 状態受信 ----------
     def _poll(self):
@@ -1481,7 +1495,7 @@ class ControlUI(PlacePanelMixin):
             self._refresh_dms()
             if self.map_win is not None and self.map_win.alive():
                 try:
-                    self.map_win.update_position(lat, lon, self.super_text)
+                    self.map_win.update_position(lat, lon, self.super_text, alt=alt)
                 except Exception:
                     pass
         elif a == "/heli/status" and len(args) >= 3:
@@ -1498,8 +1512,26 @@ class ControlUI(PlacePanelMixin):
         elif a == "/heli/shot" and len(args) >= 6:
             self._shot_text = self._describe_shot(*args[:6])
             self._refresh_dms()
+            if len(args) >= 8:
+                self._map_shot(args)
         elif a == "/heli/place" and len(args) >= 8 and self.P.get("places"):
             self._on_place_status(args)
+
+    def _map_shot(self, args) -> None:
+        """地図に撮影地点を渡す(/heli/shot の7・8番目が緯度・経度。無いときは -999)."""
+        kind, quality, _dep, err, _st, _why, lat, lon = args[:8]
+        self._shot_pos = None if lat < -900 else (lat, lon, err if err >= 0 else None,
+                                                  kind in ("shot", "place"))
+        if self.map_win is None or not self.map_win.alive():
+            return
+        try:
+            if self._shot_pos is None:
+                self.map_win.update_shot(None, None)
+            else:
+                la, lo, e, used = self._shot_pos
+                self.map_win.update_shot(la, lo, e, self.super_text if used else "", used)
+        except Exception:
+            pass
 
     def _refresh_dms(self):
         """状態帯の右端。音声4ch用では「いま何の位置を出しているか」を出す."""

@@ -167,6 +167,22 @@ class PlacePanelMixin:
         self._refresh_candidates()
         if self._editor is not None:
             self._editor.on_reference()
+        self._map_place()
+
+    def _map_place(self) -> None:
+        """地図に、いま名称を出している場所の範囲を描く(出していなければ消す)."""
+        mw = getattr(self, "map_win", None)
+        if mw is None or not mw.alive():
+            return
+        p = next((q for q in self.places if q.name == self._place_name), None) \
+            if self._place_on else None
+        try:
+            if p is None:
+                mw.update_place(None)
+            else:
+                mw.update_place(p.lat, p.lon, p.radius_m, p.name)
+        except Exception:
+            pass
 
     def _pointer_on_candidates(self) -> bool:
         try:

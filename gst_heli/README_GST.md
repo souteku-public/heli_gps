@@ -141,17 +141,26 @@ python control_ui.py
     A422 は compositor 内部で色差が作り直され、約4割重く、細かい色差模様もなまる）。
   - テロップは Python 側で「絵が変わったときだけ」AYUV に変換して送る
     （gst 側で毎フレーム RGB→YUV 変換させない）。
-  - `--burnin-margin low|normal|high`（バッチでは `MARGIN`）で時間の余裕を選ぶ。
-    `compositor latency` と `decklinkvideosink processing-deadline` を増やすもので、
-    映像・音声とも同じだけ遅れる。パイプラインの latency は normal: 約140ms /
-    high: 約194ms / low: 約87ms（疑似入力での値。入力要素の遅延を1フレームと仮定）。
-    **SDI入力→SDI出力の実遅延ではない**: ボード内部の遅れが加わり、フレーム単位に
-    切り上げられる。実機では未計測。
-  - DeckLink の「Late Frame / Dropped Frame」は GStreamer のデバッグログにしか出ない
-    ため、`GST_DEBUG=decklinkvideosink:5` を自動で付けて件数だけ数え、
-    コンソールに `[late]` 行として10秒ごとにまとめて出す（無ければ何も出さない）。
-    止めるには `--no-drop-monitor`。
-  - 実測（DeckLink の代わりに疑似ライブ入力・時刻同期つき出力で再現、4コア 2.3GHz、
+  - テロップは毎秒10枚（`--telop-fps`）。先読み queue 4枚。gst 側の負荷が約4割減る
+    （疑似ライブ入力で 0.85 → 0.53 コア）。文字の変化が画に出るまで最大約0.4秒。
+  - `--burnin-margin auto|low|normal|high|"合成ms,出力ms"`（バッチでは `MARGIN`、既定 auto）。
+    `compositor latency` と `decklinkvideosink processing-deadline` を決める。
+    auto は `calibrate_burnin.bat`（`python -m gst_heli.calibrate`）がこのPCで測った値
+    （`burnin_margin.json`）。未測定なら high。
+  - 計測ツール: 余裕を大きく取って送出し、`GST_DEBUG=aggregator:5,videoaggregator:5,
+    basesink:5,decklinkvideosink:5,decklinkvideosrc:4` を `GST_DEBUG_FILE` に書かせる。
+    合成側は aggregator の待ち（締め切りと起床時刻）から入力の余りをフレームごとに算出し、
+    最小値 − 0.5 フレームまで削る。出力側は途中の queue に溜まるためログから余りを
+    読めない（sink では常に約1フレームに見える）ので、処理期限を 20ms から順に試して
+    乱れ 0 の最小値を探し、1段上の値で長めに確認する。
+    乱れとして数えるもの: videoaggregator の「replacing old buffer」（合成が入力を捨てた。
+    **QoS も出ず、運用中の監視では見えない**）、basesink の too late、DeckLink の
+    Late/Dropped Frame、decklinkvideosrc の取りこぼし、gst-launch `-m` の qos。
+  - 運用中は gst-launch を `-m` で起動し、qos メッセージ（要素名ごと）と DeckLink の
+    Late/Dropped Frame を数えて `[late]` 行に出す。
+  - Windows: gst-launch を HIGH_PRIORITY_CLASS で起動し、送出本体は ABOVE_NORMAL。
+    両方とも Power Throttling（EcoQoS・タイマー精度の間引き）の対象外にする（`gst_heli/winperf.py`）。
+  - 実測（前回。DeckLink の代わりに疑似ライブ入力・時刻同期つき出力で再現、4コア 2.3GHz、
     20秒=600フレーム）: 他の処理で CPU が埋まった状態で、出力の予約時刻に
     間に合わなかったフレームは 従来 115 → 新 0。合成チェーンの処理時間は
     1フレームあたり 13.5ms → 8.5ms。

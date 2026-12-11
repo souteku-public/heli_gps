@@ -1,11 +1,20 @@
-"""オフライン地図ウィンドウ(ヘリ位置プロット).
+"""オフライン地図ウィンドウ(ヘリ位置・撮影地点プロット).
 
 インターネット接続なしで、同梱の市区町村境界(国土数値情報由来)を
 ベクター地図として描画し、現在のヘリ位置をマーカー表示する。
 
+音声4ch版(マップ通信データ)では**撮影地点**も描く:
+
+    赤い三角   機体(「機体」と高度を添える)
+    黄色の十字 撮影地点(推定誤差の円と、いま放送に出している文字を添える)
+    点線       機体 → 撮影地点(カメラの向き)
+    灰色の十字 撮影地点(参考): 計算はできたが放送には使っていない
+               (標高データが無い・俯角が浅い等)
+
     from ui_map import MapWindow
     mw = MapWindow(root, palette)
-    mw.update_position(lat, lon, address)   # /heli/position 受信ごとに呼ぶ
+    mw.update_position(lat, lon, address, alt=...)  # /heli/position 受信ごと
+    mw.update_shot(lat, lon, error_m, label, used)   # /heli/shot 受信ごと(4ch版)
 
 境界データの読み込み(数MB)は初回のみ・別スレッドで行う。
 """
@@ -27,12 +36,15 @@ class MapWindow:
         self.prefc = "#64d2ff"       # 都道府県境(色を変える)
         self.heli = "#ff3b30"        # ヘリ(赤)
         self.trailc = "#ff9f0a"      # 軌跡(橙)
-        self.ink = p.get("ink", "#e8e8ee")
+        self.shotc = "#ffd60a"       # 撮影地点(黄)
+        self.shot_ref = "#8e8e93"    # 撮影地点(参考・灰)
+        self.placec = "#30d158"      # 選んだ場所の範囲(緑)
+        self.ink = "#e8e8ee"          # 地図の地は常に暗いので、文字は明るい色に固定
         self.label = "#aab4d4"       # 地名ラベル
         self._muni = None            # コード→[pref, city]
 
         self.top = tk.Toplevel(parent)
-        self.top.title("ヘリ位置 地図(オフライン)")
+        self.top.title("位置の地図(オフライン・モニタ専用。放送には出ません)")
         self.top.configure(bg=p.get("bg", "#f5f5f7"))
         self.top.geometry("720x760")
 
@@ -45,11 +57,15 @@ class MapWindow:
         self._loading = True
         self._last_pos = None
         self._addr = ""
+        self._alt = None
+        self._shot = None            # (lon, lat, 誤差m, 添える文字, 放送に使っているか)
+        self._shot_mode = False      # 撮影地点を描くアプリ(4ch版)か
+        self._place = None           # (lon, lat, 半径m, 名称) 選んだ場所(場所名版)
 
         bar = ttk.Frame(self.top); bar.pack(fill="x", padx=10, pady=(10, 4))
         ttk.Button(bar, text="－", width=3, command=lambda: self.zoom(1.4)).pack(side="left")
         ttk.Button(bar, text="＋", width=3, command=lambda: self.zoom(1 / 1.4)).pack(side="left", padx=(4, 10))
-        ttk.Checkbutton(bar, text="ヘリに追従", variable=self.follow).pack(side="left")
+        ttk.Checkbutton(bar, text="追従", variable=self.follow).pack(side="left")
         self.info = ttk.Label(bar, text="地図データを読み込み中…")
         self.info.pack(side="right")
 
@@ -114,18 +130,64 @@ class MapWindow:
         self.W, self.H = e.width, e.height
         self._redraw()
 
-    def update_position(self, lat: float, lon: float, address: str = ""):
+    def update_position(self, lat: float, lon: float, address: str = "", alt=None):
         if not self.alive():
             return
         self._last_pos = (lon, lat)
         self._addr = address or ""
+        self._alt = alt
         if self.center is None or self.follow.get():
-            self.center = (lon, lat)
+            self.center = self._follow_point()
         if not self.trail or self._dist(self.trail[-1], (lon, lat)) > 0.0005:
             self.trail.append((lon, lat))
             if len(self.trail) > 600:
                 self.trail = self.trail[-600:]
         self._redraw()
+
+    def update_shot(self, lat, lon, error_m=None, label: str = "", used: bool = True):
+        """撮影地点を更新する。lat が None なら消す(計算できなかったとき)."""
+        if not self.alive():
+            return
+        self._shot_mode = True
+        self._shot = None if lat is None else (lon, lat, error_m, label or "", bool(used))
+        if self.follow.get() and self._last_pos is not None:
+            self.center = self._follow_point()
+        self._redraw()
+
+    def update_place(self, lat=None, lon=None, radius_m: float = 0.0, name: str = ""):
+        """選んだ場所(場所名版)の範囲を描く。lat が None なら消す."""
+        if not self.alive():
+            return
+        new = None if lat is None else (lon, lat, radius_m, name)
+        if new != self._place:
+            self._place = new
+            self._redraw()
+
+    def _follow_point(self):
+        """追従するときの地図の中心: 機体と撮影地点の中間(両方が見えるように)."""
+        if self._last_pos is None:
+            return self.center
+        if self._shot is not None:
+            return ((self._last_pos[0] + self._shot[0]) / 2,
+                    (self._last_pos[1] + self._shot[1]) / 2)
+        return self._last_pos
+
+    def _meters_to_px(self, m: float) -> float:
+        px_lon, _ = self._scales()
+        return m / (111320 * math.cos(math.radians(self.center[1]))) * px_lon
+
+    def _label(self, x, y, text, color, tag, dy=-14, left=False):
+        """読みやすいよう座布団付きの文字(left=True なら印の左側に置く)."""
+        c = self.canvas
+        tid = c.create_text(x - 12 if left else x + 12, y + dy, text=text,
+                            anchor="e" if left else "w", fill="#ffffff",
+                            font=("", 12, "bold"), tags=(tag,))
+        bb = c.bbox(tid)
+        if bb:
+            rid = c.create_rectangle(bb[0] - 4, bb[1] - 2, bb[2] + 4, bb[3] + 2,
+                                     fill="#000000", outline=color, tags=(tag,))
+            c.tag_lower(rid, tid)
+        return tid
 
     @staticmethod
     def _dist(a, b):
@@ -225,36 +287,116 @@ class MapWindow:
                 tp.append(x); tp.append(y)
             c.create_line(*tp, fill=self.trailc, width=2, smooth=True)
 
-        # 現在位置マーカー + 現在地の地名(読みやすいよう座布団付き)
+        # 選んだ場所の範囲(場所名版)
+        if self._place is not None:
+            plon, plat, prad, pname = self._place
+            x, y = self._project(plon, plat)
+            r = max(4.0, self._meters_to_px(prad))
+            c.create_oval(x - r, y - r, x + r, y + r, outline=self.placec, width=2,
+                          dash=(6, 4), tags=("place",))
+            c.create_text(x, y - r - 10, text=pname, fill=self.placec,
+                          font=("", 11, "bold"), tags=("place",))
+
         if self._last_pos is not None:
-            x, y = self._project(*self._last_pos)
-            c.create_line(x - 12, y, x + 12, y, fill=self.heli, width=1)
-            c.create_line(x, y - 12, x, y + 12, fill=self.heli, width=1)
-            c.create_oval(x - 6, y - 6, x + 6, y + 6, outline=self.heli, width=2)
-            place = (self._addr or "").replace("上空", "")
-            if place:
-                tx, ty = x + 12, y - 14
-                tid = c.create_text(tx, ty, text=place, anchor="w",
-                                    fill="#ffffff", font=("", 12, "bold"))
-                bb = c.bbox(tid)
-                if bb:
-                    pad = 4
-                    rid = c.create_rectangle(bb[0] - pad, bb[1] - 2, bb[2] + pad,
-                                             bb[3] + 2, fill="#000000",
-                                             outline=self.heli)
-                    c.tag_lower(rid, tid)
+            ax, ay = self._project(*self._last_pos)
+            # 機体 → 撮影地点 の点線(カメラの向き)
+            if self._shot is not None:
+                sx, sy = self._project(self._shot[0], self._shot[1])
+                col = self.shotc if self._shot[4] else self.shot_ref
+                c.create_line(ax, ay, sx, sy, fill=col, width=2, dash=(4, 4),
+                              tags=("los",))
+            # 機体(赤い三角)
+            c.create_polygon(ax, ay - 9, ax - 8, ay + 7, ax + 8, ay + 7,
+                             fill=self.heli, outline="#ffffff", width=1,
+                             tags=("aircraft",))
+            if self._shot_mode:
+                alt = f"  高度 {self._alt:.0f}m" if self._alt is not None else ""
+                # 文字は撮影地点と反対側に置く(点線や撮影地点の文字と重ならないよう)
+                left = False
+                dy = -14
+                if self._shot is not None:
+                    sx, sy = self._project(self._shot[0], self._shot[1])
+                    left = sx > ax
+                    dy = 16 if sy < ay else -14
+                self._label(ax, ay, "機体" + alt, self.heli, "aircraft_label",
+                            dy=dy, left=left)
+            else:
+                place = (self._addr or "").replace("上空", "")
+                if place:
+                    self._label(ax, ay, place, self.heli, "aircraft_label")
+
+        # 撮影地点(十字・誤差の円・放送中の文字)
+        if self._shot is not None:
+            slon, slat, err, text, used = self._shot
+            sx, sy = self._project(slon, slat)
+            col = self.shotc if used else self.shot_ref
+            if err and err > 0:
+                r = max(6.0, self._meters_to_px(err))
+                c.create_oval(sx - r, sy - r, sx + r, sy + r, outline=col, width=1,
+                              tags=("shot",))
+            c.create_line(sx - 12, sy, sx + 12, sy, fill=col, width=3, tags=("shot",))
+            c.create_line(sx, sy - 12, sx, sy + 12, fill=col, width=3, tags=("shot",))
+            head = "撮影地点" if used else "撮影地点(参考・放送に未使用)"
+            left = dy = None
+            if self._last_pos is not None:
+                ax, ay = self._project(*self._last_pos)
+                left = sx < ax
+                dy = 16 if sy >= ay else -14
+            self._label(sx, sy, head + (f"  {text}" if text else ""), col,
+                        "shot_label", dy=dy if dy is not None else 16, left=bool(left))
+        elif self._shot_mode and self._last_pos is not None:
+            c.create_text(self.W - 12, 14, text="撮影地点: 計算できません", anchor="ne",
+                          fill=self.shot_ref, font=("", 11, "bold"), tags=("shot_none",))
+
+        # 凡例(4ch版)
+        if self._shot_mode:
+            lx, ly = 14, 14
+            c.create_rectangle(lx - 6, ly - 8, lx + 230, ly + 46, fill="#000000",
+                               outline=self.line, tags=("legend",))
+            c.create_polygon(lx + 6, ly - 4, lx, ly + 7, lx + 12, ly + 7,
+                             fill=self.heli, tags=("legend",))
+            c.create_text(lx + 22, ly + 2, text="機体", anchor="w", fill="#ffffff",
+                          font=("", 10), tags=("legend",))
+            c.create_line(lx, ly + 24, lx + 12, ly + 24, fill=self.shotc, width=3,
+                          tags=("legend",))
+            c.create_line(lx + 6, ly + 18, lx + 6, ly + 30, fill=self.shotc, width=3,
+                          tags=("legend",))
+            c.create_text(lx + 22, ly + 24, text="撮影地点(円は推定誤差)", anchor="w",
+                          fill="#ffffff", font=("", 10), tags=("legend",))
+            c.create_line(lx + 120, ly + 2, lx + 150, ly + 2, fill=self.shotc, width=2,
+                          dash=(4, 4), tags=("legend",))
+            c.create_text(lx + 156, ly + 2, text="カメラの向き", anchor="w",
+                          fill="#ffffff", font=("", 10), tags=("legend",))
 
         # スケールバー(概算)
-        px_lon, _ = self._scales()
-        km = 5.0
-        seg = (km * 1000) / (111320 * math.cos(math.radians(self.center[1]))) * px_lon
+        # 画面幅の 1/4 程度に収まる区切りのよい長さを選ぶ
+        for km in (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100):
+            seg = self._meters_to_px(km * 1000)
+            if seg >= self.W / 8:
+                break
         if 20 < seg < self.W:
             y0 = self.H - 24
-            c.create_line(16, y0, 16 + seg, y0, fill=self.ink, width=2)
-            c.create_text(16 + seg / 2, y0 - 10, text=f"{km:.0f} km",
-                          fill=self.ink, font=("", 9))
+            c.create_line(16, y0, 16 + seg, y0, fill=self.ink, width=2, tags=("scale",))
+            c.create_text(16 + seg / 2, y0 - 10,
+                          text=f"{km:g} km" if km >= 1 else f"{km * 1000:.0f} m",
+                          fill=self.ink, font=("", 9), tags=("scale",))
 
         if self._last_pos is not None:
             lon, lat = self._last_pos
-            txt = f"{self._addr}   {lat:.5f}, {lon:.5f}   (span {self.span:.2f}°)"
+            if self._shot_mode:
+                if self._shot is not None:
+                    d = self._ground_m(self._last_pos, self._shot[:2])
+                    txt = f"機体→撮影地点 水平 {d / 1000:.2f}km"
+                else:
+                    txt = "撮影地点: —"
+            else:
+                txt = f"{self._addr}   {lat:.5f}, {lon:.5f}   (span {self.span:.2f}°)"
             self.info.config(text=txt)
+
+    @staticmethod
+    def _ground_m(a, b) -> float:
+        """2点(経度, 緯度)の水平距離[m](近距離の近似)."""
+        lat0 = math.radians((a[1] + b[1]) / 2)
+        dx = (b[0] - a[0]) * 111320 * math.cos(lat0)
+        dy = (b[1] - a[1]) * 110540
+        return math.hypot(dx, dy)

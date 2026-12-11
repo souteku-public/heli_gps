@@ -849,11 +849,11 @@ def test_burnin_margin_sets_latency_and_deadline(margin, lat, deadline):
         assert cmd.rstrip().endswith(f"processing-deadline={deadline}000000")
 
 
-def test_burnin_margin_default_is_normal_and_rejects_unknown():
+def test_burnin_margin_default_is_auto_and_rejects_unknown():
     import inspect
     from gst_heli.gst_subprocess import GstSubprocessBridge
     sig = inspect.signature(GstSubprocessBridge.__init__)
-    assert sig.parameters["margin"].default == "normal"
+    assert sig.parameters["margin"].default == "auto"
     with pytest.raises(ValueError):
         GstSubprocessBridge(lambda: None, lambda a, n: None, margin="max",
                             gst_bin="gst-launch-1.0")
@@ -1048,7 +1048,9 @@ def test_burnin_passthrough_is_bit_exact(tmp_path):
     assert r.returncode == 0, (r.stdout + r.stderr)[-800:]
     out = np.fromfile(tmp_path / "out.uyvy", np.uint8)
     n = out.size // (W * H * 2)
-    assert n >= 2
+    assert n >= N
+    # テロップ(10枚/秒)は入力より長く続くので、入力が終わった後のフレームは比べない
+    n = N
     out = out[:n * W * H * 2].reshape(n, H, W, 2)
     clear = np.ones((H, W), bool)
     clear[896:1004, 196:1704] = False               # テロップの周辺を除く
@@ -1097,7 +1099,8 @@ def test_drop_report_is_periodic_and_silent_when_clean():
     b._report_drops(105.0)
     assert logs == [], "10秒に1回だけ"
     b._report_drops(111.0)
-    assert len(logs) == 1 and "遅れ 3" in logs[0] and "欠落 1" in logs[0] and "MARGIN" in logs[0]
+    assert len(logs) == 1 and "遅れ 3" in logs[0] and "欠落 1" in logs[0]
+    assert "calibrate_burnin.bat" in logs[0]
     b._late = 2
     b._report_drops(112.0, force=True)               # 終了時は残りを必ず出す
     assert "累計 遅れ 5" in logs[-1]
@@ -1119,8 +1122,9 @@ def test_gst_env_enables_the_sink_log_only_when_outputting(monkeypatch):
 
 def test_app_exposes_the_burnin_margin_option():
     from gst_heli.app import build_parser
-    assert build_parser().parse_args([]).margin == "normal"
+    assert build_parser().parse_args([]).margin == "auto"
     assert build_parser().parse_args(["--burnin-margin", "high"]).margin == "high"
-    for bat in ("start_heli_burnin.bat", "start_cosmic_burnin.bat"):
+    for bat in ("start_heli_burnin.bat", "start_cosmic_burnin.bat",
+                "start_landmark_burnin.bat"):
         text = (pathlib.Path(__file__).resolve().parent.parent / bat).read_text(encoding="utf-8")
-        assert "--burnin-margin %MARGIN%" in text and 'set "MARGIN=normal"' in text
+        assert "--burnin-margin %MARGIN%" in text and 'set "MARGIN=auto"' in text

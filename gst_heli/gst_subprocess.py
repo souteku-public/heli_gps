@@ -28,6 +28,8 @@ import time
 
 import numpy as np
 
+from . import winperf
+
 
 def find_gst_launch(explicit: str | None = None) -> str:
     """gst-launch-1.0 の実行パスを探す."""
@@ -152,10 +154,13 @@ class _TcpServer:
 
 # バーンイン時の「時間の余裕」: (合成の待ち時間[ms], 出力の処理期限[ms])
 #
+#   auto   既定。calibrate_burnin.bat で **このPCで測って決めた値**
+#          (burnin_margin.json)を使う。まだ測っていなければ high。
 #   low    従来どおり(GStreamer の既定)。遅延は最小だが、PC が少しでも
-#          忙しいと出力の予約時刻に間に合わないフレームが出てカクつく。
-#   normal 既定。入出力の遅延が low より約 53ms(1.6フレーム)増える。
-#   high   さらに約 53ms 増やす。normal でも [late] の行が出続ける PC 用。
+#          忙しいと間に合わないフレームが出てカクつく。
+#   normal low より約 53ms 多く待つ。
+#   high   low より約 107ms 多く待つ。測っていないときの既定。
+#   "合成,出力"  ミリ秒で直接指定(例 "40,30")。calibrate の結果と同じ形。
 #
 # 遅延は映像と音声に同じだけ掛かるので、リップシンクは変わらない。
 BURNIN_MARGINS = {
@@ -163,6 +168,58 @@ BURNIN_MARGINS = {
     "normal": (33, 40),
     "high": (67, 60),
 }
+MARGIN_FILE = "burnin_margin.json"
+# 計測(calibrate)のときだけ有効にする GStreamer のログ。
+#   aggregator:5       合成が入力を待った時間(フレームごと)
+#   videoaggregator:5  間に合わなかった入力フレームを捨てた記録
+#   basesink:5         出力に届いたときの余裕(フレームごと)
+#   decklinkvideosink:5 / decklinkvideosrc:4  DeckLink の遅れ・取りこぼし
+CALIBRATION_DEBUG = ("aggregator:5,videoaggregator:5,basesink:5,"
+                     "decklinkvideosink:5,decklinkvideosrc:4")
+MARGIN_UNCALIBRATED = "high"
+
+
+def _app_dir() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_calibrated_margin(path: str | None = None):
+    """calibrate_burnin で保存した値 (合成ms, 出力ms, 内容) を返す。無ければ None."""
+    import json
+    path = path or os.path.join(_app_dir(), MARGIN_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        comp, dl = int(d["comp_ms"]), int(d["deadline_ms"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not (0 <= comp <= 1000 and 0 <= dl <= 1000):
+        return None
+    return comp, dl, d
+
+
+def resolve_margin(spec: str, path: str | None = None) -> tuple[int, int, str]:
+    """余裕の指定 → (合成の待ち時間ms, 出力の処理期限ms, 説明)。だめなら ValueError."""
+    spec = str(spec).strip().lower()
+    if spec in BURNIN_MARGINS:
+        c, d = BURNIN_MARGINS[spec]
+        return c, d, spec
+    if spec == "auto":
+        got = load_calibrated_margin(path)
+        if got is not None:
+            c, d, info = got
+            when = info.get("measured_at", "")
+            return c, d, f"auto(このPCの実測値 {when})".replace(" )", ")")
+        c, d = BURNIN_MARGINS[MARGIN_UNCALIBRATED]
+        return c, d, (f"auto(未測定のため {MARGIN_UNCALIBRATED}。"
+                      "calibrate_burnin.bat で測ると遅延を詰められます)")
+    m = re.fullmatch(r"(\d{1,4})\s*[,/]\s*(\d{1,4})", spec)
+    if m:
+        c, d = int(m.group(1)), int(m.group(2))
+        if c <= 1000 and d <= 1000:
+            return c, d, f"{c},{d}"
+    raise ValueError("余裕(margin)は auto / low / normal / high / \"合成ms,出力ms\" "
+                     f"のいずれかで指定してください: {spec!r}")
 
 
 def _round_up_4(n: int) -> int:
@@ -307,15 +364,24 @@ class GstSubprocessBridge:
                  # 食い違うと compositor の交渉が失敗する(not-negotiated)。
                  deinterlace=False, audio_debug=True, audio_timestamp=True,
                  out_mode="fillkey", av_offset_ms=0, audio_only=False,
-                 comp_format="auto", margin="normal", drop_monitor=True):
+                 comp_format="auto", margin="auto", drop_monitor=True,
+                 telop_fps=10, debug_file=None, margin_file=None):
         # バーンイン合成時の中間フォーマット(色の通り道)。詳細は
         # _build_cmd_burnin / _resolve_comp_format を参照。
         #   "auto" = AYUV(入力の色を完全に保ち、かつ最も軽い)
         self.comp_format = comp_format
         # バーンイン時の「時間の余裕」。詳細は BURNIN_MARGINS を参照。
-        if margin not in BURNIN_MARGINS:
-            raise ValueError(f"margin は {list(BURNIN_MARGINS)} のいずれか: {margin!r}")
         self.margin = margin
+        self.comp_lat_ms, self.deadline_ms, self.margin_label = resolve_margin(
+            margin, margin_file)
+        # バーンインでテロップを送る頻度[枚/秒]。下記 _build_cmd_burnin 参照。
+        self.telop_fps = max(1, min(30, int(telop_fps)))
+        # 計測用(calibrate): GStreamer の詳しいログをこのファイルに書かせる
+        self.debug_file = debug_file
+        self._qos: dict[str, int] = {}
+        self._qos_total: dict[str, int] = {}
+        self._t_start = time.monotonic()
+        self._event_times: list[float] = []   # 乱れを検知した時刻(calibrate 用)
         # 出力が期限に間に合わなかったフレームを数えてログに出す(下記 _log_loop)
         self.drop_monitor = drop_monitor
         self._late = self._dropped = 0
@@ -512,7 +578,8 @@ class GstSubprocessBridge:
         return ["decklinkvideosrc", f"device-number={self.in_device}",
                 f"connection={self.vconnection}", f"mode={self.vmode}", "!"] + sink
 
-    def _telop_src(self, interlaced: bool = False, fmt: str = "bgra"):
+    def _telop_src(self, interlaced: bool = False, fmt: str = "bgra",
+                   framerate: str | None = None):
         """Pythonから来る BGRA テロップ(TCP) をフレームに切り出す.
 
         interlaced=True のとき interleaved と名乗らせる。compositor は
@@ -522,7 +589,7 @@ class GstSubprocessBridge:
         return ["tcpclientsrc", "host=127.0.0.1", f"port={self.video_port}", "!",
                 "rawvideoparse", "use-sink-caps=false", f"format={fmt}",
                 f"width={self.width}", f"height={self.height}",
-                f"framerate={self.framerate}"]  \
+                f"framerate={framerate or self.framerate}"]  \
             + (["interlaced=true"] if interlaced else []) + ["!"]
 
     def _build_cmd_preview(self):
@@ -559,7 +626,7 @@ class GstSubprocessBridge:
                       f"mode={self.mode}", "video-format=8bit-bgra",
                       f"keyer-mode={self.keyer}"]
         vin = self._video_in(["fakesink", "sync=false"])
-        return [self.gst, "-e"] + vin + self._audio_sink_branch() + video_out
+        return [self.gst, "-e", "-m"] + vin + self._audio_sink_branch() + video_out
 
     # ---- バーンイン: 入力映像+音声にテロップを焼き込んで1本で出力 ----
     def _audio_branch_burnin(self):
@@ -655,7 +722,7 @@ class GstSubprocessBridge:
            Python 側で「絵が変わったときだけ」変換して送る。
         """
         Q = self._VQ
-        comp_lat_ms, deadline_ms = BURNIN_MARGINS[self.margin]
+        comp_lat_ms, deadline_ms = self.comp_lat_ms, self.deadline_ms
         cf = self._resolve_comp_format()
         cf_caps = [f"video/x-raw,format={cf}", "!"] if cf else []
         # 入出力の色変換(UYVY⇔合成用の形式)は「並べ替えるだけ」にする。
@@ -673,11 +740,24 @@ class GstSubprocessBridge:
         vin = self._video_in(Q + vin_conv + Q + ["comp.sink_0"])
         # テロップ(α付き) → compositor.sink_1(アルファ合成で上に乗る)
         # 入力映像とインターレース指定を揃える(揃っていないと not-negotiated)
+        #
+        # テロップは **毎秒 telop_fps 枚(既定10)** だけ送る。中身が変わるのは
+        # 1秒に1回程度なのに 29.97 枚送ると、1920x1080 で毎秒 250MB を
+        # Python→gst に流すことになり、CPU とメモリ帯域を食う(実測で gst の
+        # スレッドの中で最も重かった)。compositor は次の1枚が来るまで直前の
+        # テロップを使い続けるので、見た目は変わらない。文字が変わってから
+        # 画に出るまでの遅れは最大でおよそ 0.4 秒。
+        #
+        # 先読みの queue(4枚=0.4秒ぶん)は、Python 側が一瞬止まっても
+        # (画面描画・GC 等)テロップが途切れず、compositor が待たされない
+        # ようにするため。
         wire = self._telop_wire_format()
-        telop = self._telop_src(self._telop_interlaced(), wire)
+        telop = self._telop_src(self._telop_interlaced(), wire,
+                                framerate=f"{self.telop_fps}/1")
         if wire == "bgra":
             telop += ["videoconvert", "!"] + cf_caps
-        telop += Q + ["comp.sink_1"]
+        telop += ["queue", "max-size-buffers=4", "max-size-bytes=0",
+                  "max-size-time=0", "!", "comp.sink_1"]
         # 合成 → 番組映像として焼き込み出力(keyer=off)
         #
         # ここで **compositor の出力フォーマットを明示する** のが重要。
@@ -712,11 +792,11 @@ class GstSubprocessBridge:
             full = (f"video/x-raw,width={self.width},height={self.height},"
                     f"framerate={self.framerate},interlace-mode=interleaved")
             comp += ["capssetter", "join=false", f"caps={full}", "!"] + conv
-        comp += Q + ["decklinkvideosink", f"device-number={self.out_device}",
+        comp += Q + ["decklinkvideosink", "name=vout", f"device-number={self.out_device}",
                      f"mode={self.mode}", "video-format=8bit-yuv", "keyer-mode=off"]
         if deadline_ms != 20:                 # 20ms は GStreamer の既定値
             comp += [f"processing-deadline={deadline_ms * 1_000_000}"]
-        return [self.gst, "-e"] + vin + telop + comp + self._audio_branch_burnin()
+        return [self.gst, "-e", "-m"] + vin + telop + comp + self._audio_branch_burnin()
 
     def start(self):
         # サーバを先に立ててから gst を起動(接続先が居る状態にする)。
@@ -742,15 +822,24 @@ class GstSubprocessBridge:
         self._frame_bytes = (a422_frame_size(self.width, self.height)
                              if self._wire == "a422" else self.width * self.height * 4)
         cmd = self._build_cmd()
+        self._t_start = time.monotonic()
         self.on_log("gst-launch 起動:\n  " + " ".join(cmd))
         if self.out_mode == "burnin" and not (self.preview or self.audio_only):
-            lat, dl = BURNIN_MARGINS[self.margin]
-            self.on_log(f"[burnin] 余裕={self.margin}(合成 +{lat}ms / 出力 {dl}ms)  "
-                        f"テロップ形式={self._wire.upper()}")
+            self.on_log(f"[burnin] 余裕={self.margin_label}"
+                        f"(合成 +{self.comp_lat_ms}ms / 出力 {self.deadline_ms}ms)  "
+                        f"テロップ={self._wire.upper()} {self.telop_fps}枚/秒")
+        on_air = not (self.preview or self.audio_only)
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, bufsize=1,
-                                      universal_newlines=True, env=self._gst_env())
-        threading.Thread(target=self._log_loop, daemon=True).start()
+                                      universal_newlines=True, env=self._gst_env(),
+                                      **winperf.popen_kwargs(on_air))
+        if on_air:
+            for msg in winperf.boost_process(self._proc, high=True):
+                self.on_log("[perf] " + msg)
+            for msg in winperf.boost_self():
+                self.on_log("[perf] " + msg)
+        self._log_thread = threading.Thread(target=self._log_loop, daemon=True)
+        self._log_thread.start()
 
     def _gst_env(self):
         """gst-launch に渡す環境変数.
@@ -763,6 +852,13 @@ class GstSubprocessBridge:
         利用者が自分で GST_DEBUG を設定している場合はそれを尊重する。
         """
         env = dict(os.environ)
+        if self.debug_file:
+            # 計測用(calibrate)。合成と出力の待ち時間を1フレームずつ記録する。
+            # 量が多い(毎秒数百行)ので画面には出さず、ファイルに書かせる。
+            env["GST_DEBUG"] = CALIBRATION_DEBUG
+            env["GST_DEBUG_FILE"] = str(self.debug_file)
+            env["GST_DEBUG_NO_COLOR"] = "1"
+            return env
         watching = (self.drop_monitor and not self.audio_only and not self.preview)
         if watching and not env.get("GST_DEBUG"):
             env["GST_DEBUG"] = "decklinkvideosink:5"
@@ -779,30 +875,81 @@ class GstSubprocessBridge:
             return False
         if "Late Frame" in line:
             self._late += 1
+            self._mark_event()
         elif "Dropped Frame" in line or "too late" in line:
             self._dropped += 1
+            self._mark_event()
         elif " ERROR " in line or " WARN " in line:
             return False                      # 警告・エラーは従来どおり見せる
         return True
 
+    # gst-launch -m が出すバスメッセージ: Got message #12 from element "vout" (qos): ...
+    _BUS_LINE = re.compile(r'^Got message #\d+ from (?:element|pipeline|pad|bin|object) '
+                           r'"([^"]*)" \(([\w-]+)\)')
+    # 要素名 → 画面に出す呼び名
+    _QOS_NAMES = (("vout", "出力で破棄"), ("decklinkvideosink", "出力で破棄"),
+                  ("decklinkvideosrc", "入力の取りこぼし"), ("comp", "合成で破棄"))
+
+    def _count_bus_line(self, line: str) -> bool:
+        """-m のバスメッセージなら処理して True(=画面には出さない).
+
+        qos は「フレームを捨てた」という知らせ。数えるだけにする。
+        警告・エラーは gst-launch が別の行(WARNING:/ERROR:)でも出すので、
+        こちらの重複は出さない。それ以外(状態遷移など)は出さない。
+        """
+        m = self._BUS_LINE.match(line)
+        if not m:
+            return False
+        if m.group(2) == "qos":
+            name = m.group(1)
+            label = next((lab for key, lab in self._QOS_NAMES if name.startswith(key)),
+                         f"{name}で破棄")
+            self._qos[label] = self._qos.get(label, 0) + 1
+            self._mark_event()
+        return True
+
+    def _mark_event(self) -> None:
+        if len(self._event_times) < 100_000:
+            self._event_times.append(time.monotonic())
+
     def _report_drops(self, now: float, force: bool = False) -> None:
-        """出力の時間切れを 10 秒ごとにまとめて知らせる(無ければ何も出さない)."""
+        """フレームの遅れ・破棄を 10 秒ごとにまとめて知らせる(無ければ何も出さない)."""
         if not force and now - self._drop_report_at < 10.0:
             return
         self._drop_report_at = now
-        if self._late or self._dropped:
+        if self._late or self._dropped or self._qos:
             self._late_total += self._late
             self._dropped_total += self._dropped
-            self.on_log(f"[late] 出力の予約時刻に間に合わなかったフレーム: 遅れ {self._late} / "
-                        f"欠落 {self._dropped}(累計 遅れ {self._late_total} / "
-                        f"欠落 {self._dropped_total})。続く場合は起動バッチの "
-                        "MARGIN を high にしてください")
+            for k, v in self._qos.items():
+                self._qos_total[k] = self._qos_total.get(k, 0) + v
+            parts = []
+            if self._late or self._dropped:
+                parts.append(f"出力の予約時刻に遅れ {self._late} / 欠落 {self._dropped}")
+            parts += [f"{k} {v}" for k, v in self._qos.items()]
+            total = [f"{k} {v}" for k, v in (("遅れ", self._late_total),
+                                              ("欠落", self._dropped_total),
+                                              *self._qos_total.items()) if v]
+            self.on_log("[late] フレームが乱れました: " + " / ".join(parts)
+                        + f"(累計 {' / '.join(total)})。"
+                        "続く場合は calibrate_burnin.bat で余裕を測り直してください")
             self._late = self._dropped = 0
+            self._qos = {}
+
+    def drop_summary(self, skip_first_s: float = 5.0) -> dict:
+        """これまでの遅れ・破棄の合計(calibrate 用).
+
+        起動直後の数秒は数えない(立ち上がりの乱れで毎回「乱れあり」に
+        ならないように。calibrate のログ集計と同じ扱い)。
+        """
+        self._report_drops(time.monotonic(), force=True)
+        after = sum(1 for t in self._event_times if t - self._t_start >= skip_first_s)
+        return {"events": after, "late": self._late_total,
+                "dropped": self._dropped_total, **self._qos_total}
 
     def _log_loop(self):
         for line in self._proc.stdout:
             line = line.rstrip()
-            if self._count_debug_line(line):
+            if self._count_debug_line(line) or self._count_bus_line(line):
                 self._report_drops(time.monotonic())
                 continue
             self._report_drops(time.monotonic())
@@ -864,8 +1011,11 @@ class GstSubprocessBridge:
     def wait(self):
         if self._proc:
             rc = self._proc.wait()
+            t = getattr(self, "_log_thread", None)
+            if t is not None:
+                t.join(timeout=3.0)           # 残りのログを読み切ってから集計する
             self._report_drops(time.monotonic(), force=True)
-            if rc != 0:
+            if rc != 0 and not getattr(self, "_stopping", False):
                 msg = self.diagnose()
                 if msg:
                     self.on_log(msg)
@@ -874,6 +1024,7 @@ class GstSubprocessBridge:
                                 "上のログを確認してください。")
 
     def stop(self):
+        self._stopping = True
         if self._proc and self._proc.poll() is None:
             try:
                 self._proc.terminate()

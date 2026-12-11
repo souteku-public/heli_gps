@@ -68,7 +68,10 @@ class CosmicStatusSender(base.StatusSender):
                 "/heli/shot", str(st["kind"]), str(st["shot_quality"]),
                 float(st["depression"] if st["depression"] is not None else -1.0),
                 float(st["error_m"] if st["error_m"] is not None else -1.0),
-                str(st["station"]), str(st["shot_reason"]))
+                str(st["station"]), str(st["shot_reason"]),
+                # 地図に撮影地点を描くための座標(無いときは -999)
+                float(st["shot_lat"] if st["shot_lat"] is not None else -999.0),
+                float(st["shot_lon"] if st["shot_lon"] is not None else -999.0))
         except Exception:
             pass
 
